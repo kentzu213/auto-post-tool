@@ -194,6 +194,14 @@ cat > "$DEPLOY_DIR/Caddyfile" <<EOF
 		}
 	}
 
+	# The Izzi AI app opens Auto Post by posting a one-time ticket here.
+	handle /auth/izzi-sso {
+		reverse_proxy api:3001 {
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Forwarded-Host {host}
+		}
+	}
+
 	# Everything else → the Next.js web app.
 	handle {
 		reverse_proxy web:3000 {

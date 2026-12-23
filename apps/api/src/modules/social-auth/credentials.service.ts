@@ -20,6 +20,11 @@ export interface CredentialOutput {
   updatedAt: Date;
 }
 
+function publicCallback(platform: string): string | undefined {
+  const base = process.env.PUBLIC_APP_URL?.trim();
+  return base ? `${new URL(base).origin}/api/social-auth/callback/${platform}` : undefined;
+}
+
 /**
  * Service quản lý API credentials cho các Social Providers.
  * 
@@ -52,10 +57,13 @@ export class CredentialsService {
   };
 
   // ⚠️ Defaults chỉ dùng khi .env không set. TikTok BẮT BUỘC HTTPS — luôn set TIKTOK_REDIRECT_URI trong .env
+  // PUBLIC_APP_URL là địa chỉ khách mở app; provider phải quay về đúng địa chỉ đó.
   private readonly DEFAULT_REDIRECT_URIS: Record<string, string> = {
-    facebook: 'http://localhost:3001/social-auth/callback/facebook',
-    youtube: 'http://localhost:3001/social-auth/callback/youtube',
-    tiktok: process.env.TIKTOK_REDIRECT_URI || 'https://localhost:3001/social-auth/callback/tiktok',
+    facebook: publicCallback('facebook') ?? 'http://localhost:3001/social-auth/callback/facebook',
+    youtube: publicCallback('youtube') ?? 'http://localhost:3001/social-auth/callback/youtube',
+    tiktok:
+      process.env.TIKTOK_REDIRECT_URI ||
+      (publicCallback('tiktok') ?? 'https://localhost:3001/social-auth/callback/tiktok'),
   };
 
   constructor(

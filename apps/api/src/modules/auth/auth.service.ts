@@ -246,5 +246,21 @@ export class AuthService {
       } : null,
     };
   }
-}
 
+  /** Phiên cho đúng một workspace mà người dùng là thành viên (mở từ Izzi AI). */
+  async issueWorkspaceSession(userId: string, workspaceId: string) {
+    const member = await this.prisma.teamMember.findUnique({
+      where: { workspaceId_userId: { workspaceId, userId } },
+      include: { user: true, workspace: true },
+    });
+    if (!member) {
+      throw new UnauthorizedException('Không tìm thấy workspace của tài khoản Izzi này');
+    }
+
+    return {
+      accessToken: this.jwtService.sign({ sub: userId, email: member.user.email, workspaceId }),
+      user: { id: userId, email: member.user.email, name: member.user.name },
+      defaultWorkspace: { id: workspaceId, name: member.workspace.name, role: member.role },
+    };
+  }
+}
