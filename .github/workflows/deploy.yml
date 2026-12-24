@@ -14,11 +14,8 @@
 #   uses, so deploy and rollback select the artifact identically.
 #
 # ── Trigger ───────────────────────────────────────────────────────────────────
-#   Chains off the CI/CD Pipeline via `workflow_run` so it only runs AFTER images are
-#   published. Restricted (see `resolve.if`) to successful PUSH-triggered CI runs
-#   (master/main/tags — the refs that publish), so PR CI runs never deploy.
-#   `workflow_dispatch` allows an operator to (re)promote a specific SHA manually.
-#   NOTE: `workflow_run` only fires when this file is on the repo default branch.
+#   Manual only: merging to master publishes images (ci.yml) and changes no host. An
+#   operator starts the promotion from the Actions tab once those images exist.
 #
 # ── Action pinning / supply chain ─────────────────────────────────────────────
 #   Only first-party actions are used (actions/checkout@v4, actions/setup-node@v4),
@@ -31,13 +28,10 @@
 name: Deploy
 
 on:
-  workflow_run:
-    workflows: ['CI/CD Pipeline']
-    types: [completed]
   workflow_dispatch:
     inputs:
       commit_sha:
-        description: 'Commit SHA to deploy (defaults to the SHA from the last CI run)'
+        description: 'Full commit SHA to deploy, with scripts/deploy-host.sh in it (defaults to the head of the selected branch)'
         required: false
       semver:
         description: 'Semantic version to record in the audit log (optional)'
@@ -48,9 +42,9 @@ on:
 permissions:
   contents: read
 
-# Never let two deploys of the same ref race each other onto the hosts.
+# Never let two deploys race each other onto the hosts.
 concurrency:
-  group: deploy-${{ github.ref }}
+  group: deploy
   cancel-in-progress: false
 
 jobs:
@@ -58,12 +52,6 @@ jobs:
   resolve:
     name: Resolve artifact identity
     runs-on: ubuntu-latest
-    # Only deploy for a successful, push-triggered CI run (those are the runs that
-    # publish images), or a manual dispatch. PR CI runs are excluded.
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push')
     outputs:
       commit_sha: ${{ steps.id.outputs.commit_sha }}
       image_tag: ${{ steps.id.outputs.image_tag }}
@@ -75,26 +63,22 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           DISPATCH_SHA: ${{ github.event.inputs.commit_sha }}
           DISPATCH_SEMVER: ${{ github.event.inputs.semver }}
-          WR_SHA: ${{ github.event.workflow_run.head_sha }}
-          WR_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
           set -euo pipefail
-          # Prefer an explicit dispatch SHA; otherwise the head SHA of the CI run.
-          SHA="${DISPATCH_SHA:-$WR_SHA}"
-          if [ -z "$SHA" ]; then
-            echo "::error::No commit SHA available to deploy." >&2
-            exit 1
-          fi
+          SHA="${DISPATCH_SHA:-$GITHUB_SHA}"
           # GHCR repository paths must be lowercase.
           OWNER_LC=$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')
           # Semver: dispatch input wins; else derive like ci.yml (vX.Y.Z tag → X.Y.Z, else dev).
           SEMVER="${DISPATCH_SEMVER:-}"
           if [ -z "$SEMVER" ]; then
-            case "$WR_BRANCH" in
-              v*) SEMVER="${WR_BRANCH#v}" ;;
+            case "$GITHUB_REF_NAME" in
+              v*) SEMVER="${GITHUB_REF_NAME#v}" ;;
               *)  SEMVER="0.0.0-dev" ;;
             esac
           fi
+          # Both values reach a shell on the hosts.
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit_sha must be a full commit SHA." >&2; exit 1; }
+          [[ "$SEMVER" =~ ^[0-9A-Za-z.+-]+$ ]] || { echo "::error::semver has characters that are not allowed." >&2; exit 1; }
           {
             echo "commit_sha=$SHA"
             echo "image_tag=sha-$SHA"
@@ -104,9 +88,10 @@ jobs:
           echo "Resolved artifact: ghcr.io/$OWNER_LC/autopost-*:sha-$SHA (semver=$SEMVER)"
 
   # ─── STAGING DEPLOY (Task 12.2 — Req 9.6 / 2.4 / 7.1) ───────────────────────
-  # Pull the :sha artifact, run the one-shot migrate BEFORE serving, recreate
-  # services, then smoke-test. A staging smoke failure fails the run here, so prod
-  # is never reached (Req 9.6: staging before prod within a Deployment_Run).
+  # Pull the :sha artifact, run the one-shot migrate BEFORE serving, replace the worker
+  # and then the api and web (scripts/deploy-host.sh), then smoke-test. A staging smoke
+  # failure fails the run here, so prod is never reached (Req 9.6: staging before prod
+  # within a Deployment_Run).
   deploy-staging:
     name: Deploy to staging + smoke
     runs-on: ubuntu-latest
@@ -123,7 +108,7 @@ jobs:
           # on by default in Node >= 22.18, so we pin 22 (ci.yml's app build uses 20).
           node-version: '22'
 
-      - name: Deploy to staging (pull → migrate → up) over SSH
+      - name: Deploy to staging (pull → migrate → worker → api + web) over SSH
         env:
           SSH_HOST: ${{ secrets.STAGING_SSH_HOST }}
           SSH_USER: ${{ secrets.STAGING_SSH_USER }}
@@ -131,25 +116,16 @@ jobs:
           DEPLOY_DIR: ${{ secrets.STAGING_DEPLOY_DIR || '/opt/autopost' }}
           IMAGE_TAG: ${{ needs.resolve.outputs.image_tag }}
           REGISTRY_OWNER: ${{ needs.resolve.outputs.registry_owner }}
+          SMOKE_API_URL: ${{ secrets.STAGING_API_URL }}
         run: |
           set -euo pipefail
+          : "${SMOKE_API_URL:?the smoke test needs the STAGING_API_URL secret}"
           install -m 700 -d ~/.ssh
           printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
           ssh-keyscan -H "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null
           ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$SSH_USER@$SSH_HOST" \
-            DEPLOY_DIR="$DEPLOY_DIR" IMAGE_TAG="$IMAGE_TAG" REGISTRY_OWNER="$REGISTRY_OWNER" 'bash -s' <<'REMOTE'
-          set -euo pipefail
-          cd "$DEPLOY_DIR"
-          export IMAGE_TAG REGISTRY_OWNER
-          COMPOSE="docker compose -f docker-compose.prod.yml -f docker-compose.deploy.yml"
-          echo "Pulling artifact ${IMAGE_TAG}…"
-          $COMPOSE pull
-          echo "Applying migrations (prisma migrate deploy) BEFORE serving — Req 7.1…"
-          $COMPOSE run --rm migrate
-          echo "Recreating services from the pulled artifact (no rebuild)…"
-          $COMPOSE up -d --no-build
-          REMOTE
+            DEPLOY_DIR="$DEPLOY_DIR" IMAGE_TAG="$IMAGE_TAG" REGISTRY_OWNER="$REGISTRY_OWNER" 'bash -s' < scripts/deploy-host.sh
 
       - name: Smoke test staging (gate before prod — Req 9.6 / 10.1)
         env:
@@ -201,30 +177,23 @@ jobs:
           node-version: '22'
 
       - name: Open SSH connection to prod
+        env:
+          SMOKE_API_URL: ${{ secrets.PROD_API_URL }}
         run: |
           set -euo pipefail
+          # Without it the smoke test would fail on a healthy release and roll it back.
+          : "${SMOKE_API_URL:?the smoke test needs the PROD_API_URL secret}"
           install -m 700 -d ~/.ssh
           printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
           ssh-keyscan -H "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null
 
-      - name: Deploy to production (pull → migrate → up) — Req 2.2/2.4/7.1
+      - name: Deploy to production (pull → migrate → worker → api + web) — Req 2.2/2.4/7.1
         id: deploy_prod
         run: |
           set -euo pipefail
           ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$SSH_USER@$SSH_HOST" \
-            DEPLOY_DIR="$DEPLOY_DIR" IMAGE_TAG="$IMAGE_TAG" REGISTRY_OWNER="$REGISTRY_OWNER" 'bash -s' <<'REMOTE'
-          set -euo pipefail
-          cd "$DEPLOY_DIR"
-          export IMAGE_TAG REGISTRY_OWNER
-          COMPOSE="docker compose -f docker-compose.prod.yml -f docker-compose.deploy.yml"
-          echo "Pulling artifact ${IMAGE_TAG}…"
-          $COMPOSE pull
-          echo "Applying migrations (prisma migrate deploy) BEFORE serving — Req 7.1…"
-          $COMPOSE run --rm migrate
-          echo "Recreating services from the pulled artifact (no rebuild)…"
-          $COMPOSE up -d --no-build
-          REMOTE
+            DEPLOY_DIR="$DEPLOY_DIR" IMAGE_TAG="$IMAGE_TAG" REGISTRY_OWNER="$REGISTRY_OWNER" 'bash -s' < scripts/deploy-host.sh
 
       - name: Smoke test production (Req 10.1)
         id: smoke_prod
@@ -236,13 +205,17 @@ jobs:
           SMOKE_PASSWORD: ${{ secrets.SMOKE_PASSWORD }}
         run: node scripts/smoke.ts
 
-      # Runs ONLY when the prod deploy succeeded but a LATER step (the smoke test)
-      # failed → Req 10.2/10.3. Resolves prev_sha from the audit log's last
-      # result=success production entry, then hands it to scripts/rollback.sh.
+      # Runs when the deploy started and it or a LATER step (the smoke test) failed
+      # → Req 10.2/10.3. Harmless when the api and web were not replaced yet. Resolves
+      # prev_sha from the audit log's last result=success production entry, then hands it
+      # to scripts/rollback.sh.
       - name: Rollback on prod smoke failure (Req 10.2/10.3)
-        if: failure() && steps.deploy_prod.outcome == 'success'
+        if: failure() && steps.deploy_prod.outcome != 'skipped'
         run: |
           set -euo pipefail
+          # The host's checkout may be older than this commit, so send the script along.
+          scp -i ~/.ssh/deploy_key -o IdentitiesOnly=yes scripts/rollback.sh \
+            "$SSH_USER@$SSH_HOST:/tmp/autopost-rollback-$RUN_ID.sh"
           ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$SSH_USER@$SSH_HOST" \
             DEPLOY_DIR="$DEPLOY_DIR" AUDIT_LOG="$AUDIT_LOG" REGISTRY_OWNER="$REGISTRY_OWNER" \
             COMMIT_SHA="$COMMIT_SHA" SEMVER="$SEMVER" RUN_ID="$RUN_ID" 'bash -s' <<'REMOTE'
@@ -262,7 +235,8 @@ jobs:
             exit 1
           fi
           echo "Rolling back production to prev_sha=$PREV_SHA…"
-          bash scripts/rollback.sh "$PREV_SHA"
+          GHCR_OWNER="$REGISTRY_OWNER" COMPOSE_FILE="$DEPLOY_DIR/docker-compose.prod.yml" \
+            bash "/tmp/autopost-rollback-$RUN_ID.sh" "$PREV_SHA"
           # Record the failed-and-rolled-back run. result="rolled_back" (NOT "success"),
           # so the previous success entry stays the rollback target for the next run.
           mkdir -p "$(dirname "$AUDIT_LOG")"

@@ -143,14 +143,14 @@ GHCR_OWNER="<owner>" bash scripts/rollback.sh
 
 Rollback an toàn về schema vì migration theo chính sách **forward-only / backward-compatible**
 (Req 7.2, 7.6, 10.4): quay về image cũ **không** đòi thao tác schema phá hủy. Script chỉ tái tạo
-`api`/`web`/`worker` (`--no-build`, không chạy `migrate`); `postgres`/`redis`/`minio`/`caddy`
+`api`/`web` (`--no-build`, không chạy `migrate`); `worker`/`postgres`/`redis`/`minio`/`caddy`
 không bị đụng tới. Chi tiết tham số (`GHCR_OWNER`, `API_HEALTH_URL`, `ROLLBACK_TIMEOUT_SECONDS`…)
 xem [`docs/ROLLBACK.md`](./ROLLBACK.md).
 
 ### 5.2 Rollback thủ công (khi không chạy được script)
 
-Nếu không dùng được `scripts/rollback.sh`, Operator quay tay theo đúng cách script làm — pin 3
-service về image GHCR tag `:sha-<PREV_SHA>` (chính là `/version.commit`), đúng tinh thần Req 10.5:
+Nếu không dùng được `scripts/rollback.sh`, Operator quay tay theo đúng cách script làm — pin `api`
+và `web` (không đụng worker, xem docs/ROLLBACK.md) về image GHCR tag `:sha-<PREV_SHA>` (chính là `/version.commit`), đúng tinh thần Req 10.5:
 
 ```bash
 # 1. Lấy PREV_SHA = full commit SHA của lần deploy production thành công liền trước
@@ -158,17 +158,16 @@ service về image GHCR tag `:sha-<PREV_SHA>` (chính là `/version.commit`), đ
 PREV_SHA="<commit-sha-thành-công-trước-đó>"
 REG="ghcr.io/<owner>"
 
-# 2. Tạo compose override trỏ api/web/worker về image :sha-<PREV_SHA> (không rebuild).
+# 2. Tạo compose override trỏ api/web về image :sha-<PREV_SHA> (không rebuild).
 cat > docker-compose.rollback.yml <<EOF
 services:
   api:    { image: ${REG}/autopost-api:sha-${PREV_SHA} }
   web:    { image: ${REG}/autopost-web:sha-${PREV_SHA} }
-  worker: { image: ${REG}/autopost-worker:sha-${PREV_SHA} }
 EOF
 
 RB="docker compose -f docker-compose.prod.yml -f docker-compose.rollback.yml"
-$RB pull api web worker
-$RB up -d --no-build api web worker      # KHÔNG chạy migrate (Req 10.4)
+$RB pull api web
+$RB up -d --no-build --no-deps api web   # KHÔNG chạy migrate (Req 10.4)
 
 # 3. Xác minh đúng artifact đã chạy và sẵn sàng phục vụ.
 curl -fsS https://api.${YOUR_DOMAIN}/version       # commit phải == $PREV_SHA

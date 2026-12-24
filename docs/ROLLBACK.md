@@ -26,7 +26,7 @@
   `<commit>` chính là giá trị nhúng vào image làm `APP_COMMIT_SHA` và trả ra ở `GET /version.commit`.
   Vì vậy **PREV_SHA = full commit SHA** — cùng một chuỗi xuất hiện ở `/version` lẫn ở tag GHCR.
 
-- Rollback = trỏ 3 service `api`/`web`/`worker` sang image `:sha-<PREV_SHA>` rồi `pull` + `up -d`.
+- Rollback = trỏ `api` và `web` sang image `:sha-<PREV_SHA>` rồi `pull` + `up -d`. **Worker giữ nguyên.**
   Data services (`postgres`/`redis`/`minio`) và `caddy` **không bị đụng tới**.
 
 - **Không có bước DB phá hủy** (Req 10.4): migration là *forward-only + backward-compatible*
@@ -34,18 +34,16 @@
   cần luôn là tập con của schema đang áp, nên quay về image cũ là an toàn mà không cần `migrate`
   ngược hay drop cột/bảng.
 
-- **Ngoại lệ — bản đầu tiên cho dời lịch và tệp theo mã kho (`claim-schedule.ts`, `media-source.ts` trong worker):**
-  - Khi triển khai: đưa **worker** lên trước, rồi mới tới `api` và `web`.
-  - Khi rollback: chỉ lùi `api` và `web`, **giữ nguyên worker**. Worker cũ không kiểm tra giờ đăng nên có
-    thể đăng một bài hai lần, và không đọc được tệp lưu theo mã.
-  - Sau khi lùi, bài chữ và bài kèm link https vẫn đăng được. **Tệp tải lên bằng `api`/`web` cũ thì không**:
-    bản cũ lưu địa chỉ nội bộ `http://minio:9000/...` mà worker mới từ chối.
-  - `scripts/rollback.sh` lùi cả ba service, nên không dùng script này để lùi về trước bản đó. Thay vào đó,
-    đổi image của riêng `api` và `web` trong file Compose override sang `:sha-<PREV_SHA>`, rồi chạy:
+- **Vì sao giữ worker:** worker luôn được triển khai trước (`scripts/deploy-host.sh`) nên hiểu được job và dữ
+  liệu của `api` cũ. Chiều ngược lại thì không: worker trước bản dời lịch (`3924bac`) không kiểm tra giờ
+  đăng nên có thể đăng một bài hai lần, và không đọc được tệp lưu theo mã kho.
+  - Chỉ khi chính worker hỏng mới lùi nó, bằng `ROLLBACK_SERVICES=worker`, và **không lùi về trước `3924bac`**.
+  - Lùi `api`/`web` về trước `3924bac`: bài chữ và bài kèm link https vẫn đăng được, nhưng **tệp tải lên thì
+    không**. Bản cũ lưu địa chỉ nội bộ `http://minio:9000/...` mà worker mới từ chối.
 
-    ```bash
-    docker compose -f docker-compose.prod.yml -f <override>.yml up -d --no-build --no-deps api web
-    ```
+- **Lần triển khai đầu tiên bằng Deploy workflow:** bản đang chạy (`3924bac`) được dựng thẳng trên máy chủ, không có
+  trên GHCR, nên script không lùi về được. Trước khi triển khai, gắn thẻ giữ lại image đang chạy của cả ba
+  service; muốn lùi thì `docker tag` lại rồi `up -d --no-build --no-deps --pull never <service>`.
 
 ---
 
@@ -81,7 +79,7 @@ Deploy workflow (task 12.3) ghi mỗi lần deploy thành công một dòng JSON
 (JSONL, mặc định `/var/log/autopost/deploys.jsonl`):
 
 ```text
-{"commit":"<sha>","semver":"x.y.z","env":"production","timestamp":"…","result":"success", …}
+{"commitSha":"<sha>","semver":"x.y.z","environment":"production","timestamp":"…","result":"success", …}
 ```
 
 Liệt kê vài bản ghi `success` gần nhất của `production` để chọn artifact tốt **trước** bản đang lỗi:
@@ -89,13 +87,13 @@ Liệt kê vài bản ghi `success` gần nhất của `production` để chọn
 ```bash
 # Có jq (đẹp + chắc chắn):
 tail -n 50 /var/log/autopost/deploys.jsonl \
-  | jq -r 'select(.env=="production" and .result=="success") | "\(.timestamp)  \(.commit)  \(.semver)"'
+  | jq -r 'select(.environment=="production" and .result=="success") | "\(.timestamp)  \(.commitSha)  \(.semver)"'
 
 # Không có jq:
-grep '"env":"production"' /var/log/autopost/deploys.jsonl | grep '"result":"success"' | tail -n 5
+grep '"environment":"production"' /var/log/autopost/deploys.jsonl | grep '"result":"success"' | tail -n 5
 ```
 
-Lấy `commit` của bản tốt **liền trước** bản đang chạy lỗi → đó là `PREV_SHA`.
+Lấy `commitSha` của bản tốt **liền trước** bản đang chạy lỗi → đó là `PREV_SHA`.
 
 ### 2.2 Từ tag GHCR (đối chiếu / khi không truy cập được audit log)
 
@@ -128,9 +126,7 @@ script tự đọc bản `success` cuối cùng cho env mục tiêu từ audit l
 
 ```bash
 # Owner GHCR: đặt env GHCR_OWNER, hoặc để script tự suy ra từ `git remote origin`.
-GHCR_OWNER="<owner>" \
-API_HEALTH_URL="http://localhost:3001" \
-  bash scripts/rollback.sh <PREV_SHA>
+GHCR_OWNER="<owner>" bash scripts/rollback.sh <PREV_SHA>
 ```
 
 ### 3.2 Cách fallback — để script tự tra audit log
@@ -147,13 +143,13 @@ Script sẽ tuần tự:
 1. **Resolve PREV_SHA** — `$1` trước, nếu trống thì lấy bản `success` mới nhất của `production`
    trong audit log (bỏ qua SHA đang chạy). Không có nguồn nào → dừng kèm lỗi rõ ràng, yêu cầu
    truyền `PREV_SHA`.
-2. **Re-deploy** — sinh một Compose override pin `api`/`web`/`worker` về
-   `ghcr.io/<owner>/autopost-{api,web,worker}:sha-<PREV_SHA>`, rồi:
-   `docker compose -f docker-compose.prod.yml -f <override> pull api web worker`
-   và `… up -d --no-build api web worker`. `--no-build` đảm bảo dùng đúng image đã publish
+2. **Re-deploy** — sinh một Compose override pin `api`/`web` về
+   `ghcr.io/<owner>/autopost-{api,web}:sha-<PREV_SHA>`, rồi:
+   `docker compose -f docker-compose.prod.yml -f <override> pull api web`
+   và `… up -d --no-build --no-deps api web`. `--no-build` đảm bảo dùng đúng image đã publish
    (không build lại từ source). **Không** chạy `migrate` (Req 10.4).
-3. **Verify** — poll `GET ${API_HEALTH_URL}/version` cho tới khi `.commit == PREV_SHA` **và**
-   `GET ${API_HEALTH_URL}/health/ready` trả **200**, trong giới hạn `ROLLBACK_TIMEOUT_SECONDS`
+3. **Verify** — poll `GET /version` của `api` cho tới khi `.commit == PREV_SHA` **và**
+   `GET /health/ready` trả **200**, trong giới hạn `ROLLBACK_TIMEOUT_SECONDS`
    (mặc định 180s). Quá hạn → thoát non-zero để Operator can thiệp.
 
 ### 3.3 Các biến điều chỉnh (env)
@@ -165,8 +161,9 @@ Script sẽ tuần tự:
 | `IMAGE_PREFIX` | `autopost` | Tiền tố tên image → `autopost-api`,… |
 | `TARGET_ENV` | `production` | Env cần khớp khi đọc audit log |
 | `DEPLOY_AUDIT_LOG` | `/var/log/autopost/deploys.jsonl` | Đường dẫn audit log JSONL |
+| `ROLLBACK_SERVICES` | `api web` | Service cần lùi. Chỉ ghi `worker` khi chính worker hỏng |
 | `COMPOSE_FILE` | `<repo>/docker-compose.prod.yml` | File compose prod |
-| `API_HEALTH_URL` | `http://localhost:3001` | Base URL API để poll |
+| `API_HEALTH_URL` | (trống: hỏi ngay trong container `api`) | Base URL API để poll |
 | `ROLLBACK_TIMEOUT_SECONDS` | `180` | Tổng thời gian chờ verify |
 | `ROLLBACK_POLL_INTERVAL` | `5` | Khoảng giữa các lần poll |
 
@@ -220,7 +217,7 @@ SMOKE_EMAIL="${SMOKE_EMAIL}" SMOKE_PASSWORD="${SMOKE_PASSWORD}" \
 - [ ] `PREV_SHA` **khác** với `/version.commit` đang chạy (không quay nhầm về bản lỗi).
 - [ ] (Nếu cần) Đã `docker login ghcr.io` để kéo được image private.
 - [ ] Đã chạy `bash scripts/rollback.sh <PREV_SHA>` với `GHCR_OWNER` đúng.
-- [ ] Script báo pull + recreate `api`/`web`/`worker` thành công (`--no-build`, không `migrate`).
+- [ ] Script báo pull + recreate `api`/`web` thành công (`--no-build`, không `migrate`).
 - [ ] `GET /version.commit` == `PREV_SHA`.
 - [ ] `GET /health/ready` trả **200**.
 - [ ] `$COMPOSE ps` cho thấy `api`/`web`/`worker` healthy; `postgres`/`redis`/`minio`/`caddy` không bị ảnh hưởng.
