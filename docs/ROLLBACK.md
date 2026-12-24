@@ -34,6 +34,19 @@
   cần luôn là tập con của schema đang áp, nên quay về image cũ là an toàn mà không cần `migrate`
   ngược hay drop cột/bảng.
 
+- **Ngoại lệ — bản đầu tiên cho dời lịch và tệp theo mã kho (`claim-schedule.ts`, `media-source.ts` trong worker):**
+  - Khi triển khai: đưa **worker** lên trước, rồi mới tới `api` và `web`.
+  - Khi rollback: chỉ lùi `api` và `web`, **giữ nguyên worker**. Worker cũ không kiểm tra giờ đăng nên có
+    thể đăng một bài hai lần, và không đọc được tệp lưu theo mã.
+  - Sau khi lùi, bài chữ và bài kèm link https vẫn đăng được. **Tệp tải lên bằng `api`/`web` cũ thì không**:
+    bản cũ lưu địa chỉ nội bộ `http://minio:9000/...` mà worker mới từ chối.
+  - `scripts/rollback.sh` lùi cả ba service, nên không dùng script này để lùi về trước bản đó. Thay vào đó,
+    đổi image của riêng `api` và `web` trong file Compose override sang `:sha-<PREV_SHA>`, rồi chạy:
+
+    ```bash
+    docker compose -f docker-compose.prod.yml -f <override>.yml up -d --no-build --no-deps api web
+    ```
+
 ---
 
 ## 1. Yêu cầu trước khi bắt đầu (Prerequisites)

@@ -13,19 +13,6 @@ import { IsString, IsOptional, IsNotEmpty, IsNumber, IsIn } from 'class-validato
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 /**
- * TTL for the presigned GET URL returned by the upload endpoint.
- *
- * LIMITATION (honest note): presigned URLs EXPIRE. A comfortably long TTL keeps
- * the immediate compose/preview + publish-now flow working, but a post
- * scheduled far in the future could have its stored URL expire before the
- * worker publishes. The proper fix is to reference media by its durable KEY and
- * mint a FRESH presigned URL (or stream) on demand at read time — that is the
- * media-serve route below (`GET /media/file`). 7 days is the maximum AWS SigV4
- * allows.
- */
-const UPLOAD_PRESIGN_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
-
-/**
  * TTL (seconds) for presigned URLs minted by the on-demand media-serve route.
  *
  * Config-driven via MEDIA_SIGNED_URL_TTL_SECONDS so operators can tune how long
@@ -224,15 +211,10 @@ export class MediaController {
     // runs lazily inside putObject so a fresh MinIO works out of the box.
     await this.storageService.putObject(key, file.buffer, file.mimetype);
 
-    // Return BOTH the durable key and a presigned GET URL. The key is the
-    // canonical reference to persist; the URL keeps the existing compose/preview
-    // and immediate-publish flow working (the web composer reads `url`, and the
-    // publish worker fetches media by URL via axios.get).
-    const url = await this.storageService.presignGet(key, UPLOAD_PRESIGN_TTL_SECONDS);
-
+    // Only the durable key: a presigned URL would expire before a far schedule and
+    // points at the internal storage host, which neither browsers nor platforms reach.
     return {
       key,
-      url,
       filename: safeName(file.originalname),
       mimetype: file.mimetype,
       size: file.size,
