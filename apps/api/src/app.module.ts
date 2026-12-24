@@ -5,6 +5,7 @@ import { AppService } from './app.service';
 import { PrismaModule } from './prisma/prisma.module';
 import { CryptoModule } from './common/services/crypto.module';
 import { AuthModule } from './modules/auth/auth.module';
+import { IzziSsoModule } from './modules/izzi-sso/izzi-sso.module';
 import { PublisherModule } from './modules/publisher/publisher.module';
 import { SchedulerModule } from './modules/scheduler/scheduler.module';
 import { AIModule } from './modules/ai/ai.module';
@@ -39,6 +40,7 @@ import { AuthorizationModule } from './modules/auth/authorization/authorization.
     PrismaModule,
     CryptoModule,
     AuthModule,
+    IzziSsoModule,
     PublisherModule,
     SchedulerModule,
     AIModule,

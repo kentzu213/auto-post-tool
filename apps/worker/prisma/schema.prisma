@@ -101,8 +101,23 @@ model Workspace {
   hashtagSets         HashtagSet[]
   rssSources          RSSSource[]
   providerCredentials ProviderCredential[]
+  izziTenant          IzziTenant?
 
   @@map("workspaces")
+}
+
+/// Links one Izzi account + Izzi workspace to its own Auto Post workspace.
+model IzziTenant {
+  id              String    @id @default(uuid())
+  accountId       String
+  izziWorkspaceId String
+  workspaceId     String    @unique
+  workspace       Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  createdAt       DateTime  @default(now())
+  lastSeenAt      DateTime  @default(now())
+
+  @@unique([accountId, izziWorkspaceId])
+  @@map("izzi_tenants")
 }
 
 model TeamMember {

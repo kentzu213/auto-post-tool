@@ -1,12 +1,16 @@
-import { Injectable, Logger, BadRequestException } from '@nestjs/common';
+import { Injectable, Logger, BadRequestException, ConflictException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CryptoService } from '../../common/services/crypto.service';
 import { Platform, AccountStatus } from '@prisma/client';
 import { ProviderManager } from './providers/provider-manager';
+import { AuthResult } from './providers/social-provider.interface';
 import { TikTokProvider } from './providers/tiktok.provider';
 import { CredentialsService } from './credentials.service';
 import { TenantScopeService } from '../auth/authorization/tenant-scope.service';
-import { signOAuthState, verifyOAuthState } from './oauth-state';
+import { OAUTH_STATE_TTL_MS, signOAuthState, verifyOAuthState } from './oauth-state';
+
+const INVALID_STATE_MESSAGE =
+  'Liên kết kết nối không hợp lệ, đã hết hạn hoặc đã được sử dụng. Vui lòng thử kết nối lại.';
 
 @Injectable()
 export class SocialAuthService {
@@ -19,6 +23,9 @@ export class SocialAuthService {
    */
   private readonly pkceStore = new Map<string, { codeVerifier: string; createdAt: number }>();
   private readonly PKCE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+
+  /** Nonce của các liên kết kết nối đã dùng → thời điểm có thể quên. Mỗi liên kết chỉ dùng một lần. */
+  private readonly usedStates = new Map<string, number>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -57,7 +64,7 @@ export class SocialAuthService {
     // Build a SIGNED OAuth `state` encoding the active workspace (Req 8.2).
     // The callback verifies this signature instead of trusting a raw value,
     // so a caller cannot forge the workspace association.
-    const state = signOAuthState(workspaceId);
+    const state = signOAuthState(workspaceId, platform);
 
     // Try to get real credentials
     const credentials = await this.credentialsService.getCredentials(workspaceId, platform);
@@ -102,9 +109,71 @@ export class SocialAuthService {
       return url;
     }
 
+    if (process.env.NODE_ENV === 'production') {
+      throw new BadRequestException(`Nền tảng ${platform} chưa được cấu hình để kết nối.`);
+    }
+
     // ⚠️ MOCK FALLBACK cho các nền tảng khác nếu chưa cấu hình
     this.logger.warn(`⚠️ [${platform}] Chưa cấu hình API credentials. Sử dụng Mock OAuth.`);
     return `http://localhost:3005/auth/mock-oauth?platform=${platform}&state=${encodeURIComponent(state)}`;
+  }
+
+  /**
+   * Tên tài khoản Izzi sẽ nhận kết nối, để người dùng kiểm tra trước khi xác nhận.
+   */
+  async describeConnection(platform: string, state: string): Promise<string> {
+    const verified = this.requireState(platform, state);
+    const workspace = await this.prisma.workspace.findUnique({
+      where: { id: verified.workspaceId },
+      select: { owner: { select: { name: true } } },
+    });
+    if (!workspace) throw new BadRequestException(INVALID_STATE_MESSAGE);
+    return workspace.owner.name;
+  }
+
+  private requireState(platform: string, state: string): { workspaceId: string; nonce: string } {
+    const verified = verifyOAuthState(state);
+    if (!verified || verified.platform !== platform || this.usedStates.has(verified.nonce)) {
+      this.logger.error(`❌ OAuth callback bị từ chối: signed state không hợp lệ, hết hạn hoặc đã dùng.`);
+      throw new BadRequestException(INVALID_STATE_MESSAGE);
+    }
+    return verified;
+  }
+
+  private markStateUsed(nonce: string): void {
+    const now = Date.now();
+    for (const [used, forgetAt] of this.usedStates) {
+      if (forgetAt < now) this.usedStates.delete(used);
+    }
+    this.usedStates.set(nonce, now + OAUTH_STATE_TTL_MS);
+  }
+
+  /**
+   * Bỏ các tài khoản MXH đang thuộc workspace khác: kết nối không được lặng lẽ
+   * chuyển trang của khách này sang khách khác.
+   */
+  private async withoutAccountsOfOthers<T>(
+    platform: Platform,
+    items: T[],
+    idOf: (item: T) => string,
+    workspaceId: string,
+  ): Promise<T[]> {
+    const taken = await this.prisma.socialAccount.findMany({
+      where: {
+        platform,
+        platformAccountId: { in: items.map(idOf) },
+        workspaceId: { not: workspaceId },
+      },
+      select: { platformAccountId: true },
+    });
+    const takenIds = new Set(taken.map((account) => account.platformAccountId));
+    const free = items.filter((item) => !takenIds.has(idOf(item)));
+    if (items.length > 0 && free.length === 0) {
+      throw new ConflictException(
+        'Trang hoặc kênh này đang kết nối với một tài khoản Izzi khác. Hãy ngắt kết nối ở đó trước.',
+      );
+    }
+    return free;
   }
 
   /**
@@ -116,17 +185,16 @@ export class SocialAuthService {
    */
   async handleOAuthCallback(platform: Platform, code: string, state: string): Promise<any[]> {
     // Verify signed state → derive the trusted workspace (Req 8.2).
-    const verified = verifyOAuthState(state);
-    if (!verified) {
-      this.logger.error(`❌ OAuth callback bị từ chối: signed state không hợp lệ hoặc thiếu.`);
-      throw new BadRequestException('Phiên kết nối không hợp lệ (state). Vui lòng thử kết nối lại.');
-    }
-    const workspaceId = verified.workspaceId;
+    const { workspaceId, nonce } = this.requireState(platform, state);
+    this.markStateUsed(nonce);
 
     this.logger.log(`🔗 OAuth callback: platform=${platform}, workspace=${workspaceId}`);
 
     // MOCK FLOW
     if (code.startsWith('mock_code_')) {
+      if (process.env.NODE_ENV === 'production') {
+        throw new BadRequestException('Mã kết nối không hợp lệ.');
+      }
       return this.handleMockCallback(platform, workspaceId);
     }
 
@@ -136,13 +204,10 @@ export class SocialAuthService {
       throw new Error(`Không tìm thấy API credentials cho ${platform}. Vui lòng cấu hình trong Settings.`);
     }
 
-    // Ensure workspace exists
-    const validWorkspaceId = await this.ensureWorkspace(workspaceId);
-
     const provider = this.providerManager.getProvider(platform);
 
     // TikTok: Retrieve stored PKCE code_verifier (keyed by the signed state)
-    let result;
+    let result: AuthResult;
     if (platform === Platform.tiktok && provider instanceof TikTokProvider) {
       const pkceEntry = this.pkceStore.get(state);
       if (!pkceEntry) {
@@ -166,7 +231,13 @@ export class SocialAuthService {
 
     // Save all accounts to DB
     const savedAccounts = [];
-    for (const account of result.accounts) {
+    const accounts = await this.withoutAccountsOfOthers(
+      platform,
+      result.accounts,
+      (account) => account.platformAccountId,
+      workspaceId,
+    );
+    for (const account of accounts) {
       const encryptedAccessToken = this.crypto.encrypt(account.accessToken);
       const encryptedRefreshToken = account.refreshToken
         ? this.crypto.encrypt(account.refreshToken)
@@ -187,10 +258,10 @@ export class SocialAuthService {
           refreshToken: encryptedRefreshToken,
           tokenExpiresAt: account.tokenExpiresAt,
           status: AccountStatus.active,
-          workspaceId: validWorkspaceId,
+          workspaceId,
         },
         create: {
-          workspaceId: validWorkspaceId,
+          workspaceId,
           platform,
           platformAccountId: account.platformAccountId,
           displayName: account.displayName,
@@ -347,16 +418,14 @@ export class SocialAuthService {
   ): Promise<any> {
     this.logger.log(`🔗 [Direct Connect] Platform=${platform}, AppID=${appId.slice(0, 6)}...`);
 
-    const validWorkspaceId = await this.ensureWorkspace(workspaceId);
-
     if (platform === 'facebook') {
-      return this.directConnectFacebook(appId, accessToken, validWorkspaceId);
+      return this.directConnectFacebook(appId, accessToken, workspaceId);
     }
     if (platform === 'youtube') {
-      return this.directConnectGeneric(platform, appId, accessToken, validWorkspaceId, 'YouTube Channel');
+      return this.directConnectGeneric(platform, appId, accessToken, workspaceId, 'YouTube Channel');
     }
     if (platform === 'tiktok') {
-      return this.directConnectGeneric(platform, appId, accessToken, validWorkspaceId, 'TikTok Account');
+      return this.directConnectGeneric(platform, appId, accessToken, workspaceId, 'TikTok Account');
     }
 
     throw new Error(`Platform không hỗ trợ: ${platform}`);
@@ -399,7 +468,8 @@ export class SocialAuthService {
     const savedAccounts = [];
 
     if (pages.length > 0) {
-      for (const page of pages) {
+      const freePages = await this.withoutAccountsOfOthers('facebook', pages, (page) => page.id, workspaceId);
+      for (const page of freePages) {
         const account = await this.prisma.socialAccount.upsert({
           where: { platform_platformAccountId: { platform: 'facebook', platformAccountId: page.id } },
           update: {
@@ -425,6 +495,7 @@ export class SocialAuthService {
       }
     } else {
       // Lưu chính token đã nhập (có thể là Page Access Token trực tiếp)
+      await this.withoutAccountsOfOthers('facebook', [userInfo], (info) => info.id, workspaceId);
       const account = await this.prisma.socialAccount.upsert({
         where: { platform_platformAccountId: { platform: 'facebook', platformAccountId: userInfo.id } },
         update: {
@@ -528,6 +599,7 @@ export class SocialAuthService {
       }
     }
 
+    await this.withoutAccountsOfOthers(platform, [platformAccountId], (id) => id, workspaceId);
     const account = await this.prisma.socialAccount.upsert({
       where: { platform_platformAccountId: { platform, platformAccountId } },
       update: {
@@ -578,8 +650,6 @@ export class SocialAuthService {
   private async handleMockCallback(platform: Platform, workspaceId: string): Promise<any[]> {
     this.logger.log(`[MOCK] Mock OAuth cho ${platform}...`);
 
-    const validWorkspaceId = await this.ensureWorkspace(workspaceId);
-
     const mockAccountId = `mock_acc_${platform}_${Date.now()}`;
     const mockInfo: Record<string, { name: string; user: string; avatar: string }> = {
       facebook: { name: 'AutoPost Facebook Page', user: '@autopost.fb', avatar: 'https://ui-avatars.com/api/?name=FB&background=1877F2&color=fff&size=150' },
@@ -600,10 +670,10 @@ export class SocialAuthService {
         accessToken: this.crypto.encrypt(`mock_access_token_${Date.now()}`),
         refreshToken: this.crypto.encrypt(`mock_refresh_token_${Date.now()}`),
         status: AccountStatus.active,
-        workspaceId: validWorkspaceId,
+        workspaceId,
       },
       create: {
-        workspaceId: validWorkspaceId,
+        workspaceId,
         platform,
         platformAccountId: mockAccountId,
         displayName: info.name,
@@ -616,41 +686,6 @@ export class SocialAuthService {
     });
 
     return [socialAccount];
-  }
-
-  /**
-   * Đảm bảo workspace tồn tại — tạo demo workspace nếu cần
-   */
-  private async ensureWorkspace(workspaceId: string): Promise<string> {
-    const existing = await this.prisma.workspace.findUnique({
-      where: { id: workspaceId },
-    });
-
-    if (existing) return workspaceId;
-
-    this.logger.log(`[ensureWorkspace] Tạo Demo workspace...`);
-
-    let demoUser = await this.prisma.user.findUnique({
-      where: { email: 'demo@autopost.local' },
-    });
-
-    if (!demoUser) {
-      const bcrypt = await import('bcrypt');
-      const hashedPassword = await bcrypt.hash('demo123456', 10);
-      demoUser = await this.prisma.user.create({
-        data: { email: 'demo@autopost.local', password: hashedPassword, name: 'Demo User' },
-      });
-    }
-
-    const workspace = await this.prisma.workspace.create({
-      data: { name: 'Demo Workspace', ownerId: demoUser.id },
-    });
-
-    await this.prisma.teamMember.create({
-      data: { workspaceId: workspace.id, userId: demoUser.id, role: 'owner' },
-    });
-
-    return workspace.id;
   }
 
   /**

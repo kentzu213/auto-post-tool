@@ -1,11 +1,13 @@
 'use client';
 
-import React, { useState, useEffect, useMemo, Suspense } from 'react';
+import React, { useState, useEffect, useMemo, useRef, Suspense } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { Facebook, Youtube, Video, Image as ImageIcon, Send, Save, Sparkles, Eye, Check, AlertCircle, X, ShieldCheck } from 'lucide-react';
 import { CHAR_LIMITS, PLATFORM_LABELS, PLATFORM_COLORS } from '../../lib/constants';
 import { useAppStore } from '../../stores/useAppStore';
 import api from '../../lib/api';
+import { isVideoFile, mediaFileProblem } from '../../lib/mediaFile';
+import { useFileDrop } from '../../lib/useFileDrop';
 
 // ============================================================
 // Types
@@ -20,6 +22,19 @@ interface SocialAccount {
 }
 
 type PreviewPlatform = 'facebook' | 'youtube' | 'tiktok';
+
+/** Plain-looking button, so the drop zone can also be used from the keyboard. Its click bubbles to the zone. */
+const PICKER_BUTTON: React.CSSProperties = {
+  background: 'none', border: 'none', padding: 0, fontFamily: 'inherit', fontWeight: 600, cursor: 'pointer',
+};
+
+/** A file already uploaded: `key` is what the post stores, `previewUrl` only lives in this tab. */
+interface AttachedFile {
+  key: string;
+  name: string;
+  isVideo: boolean;
+  previewUrl: string;
+}
 
 const PLATFORM_ICONS: Record<string, React.ElementType> = {
   facebook: Facebook,
@@ -69,27 +84,84 @@ function ComposerContent() {
   const [mediaSource, setMediaSource] = useState<'upload' | 'url'>('upload');
   const [isUploading, setIsUploading] = useState(false);
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const [attachedFile, setAttachedFile] = useState<AttachedFile | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const isMounted = useRef(false);
 
-    if (file.size > 100 * 1024 * 1024) {
-      showNotification('error', 'Dung lượng file vượt quá giới hạn 100MB!');
+  useEffect(() => {
+    isMounted.current = true;
+    return () => {
+      isMounted.current = false;
+    };
+  }, []);
+
+  // Release the preview when it is replaced or the page closes.
+  const previewUrl = attachedFile?.previewUrl;
+  useEffect(() => {
+    if (!previewUrl) return undefined;
+    return () => URL.revokeObjectURL(previewUrl);
+  }, [previewUrl]);
+
+  const attachFile = async (file: File) => {
+    const problem = mediaFileProblem(file);
+    if (problem) {
+      showNotification('error', problem);
       return;
     }
 
+    const previousSource = mediaSource;
+    setMediaSource('upload');
     setIsUploading(true);
     try {
       const formData = new FormData();
       formData.append('file', file);
-      const res = await api.upload<{ url: string; filename: string }>('/media/upload', formData);
-      setMediaUrl(res.url);
+      const { key } = await api.upload<{ key: string }>('/media/upload', formData);
+      if (!isMounted.current) return;
+      setMediaUrl('');
+      setAttachedFile({
+        key,
+        name: file.name,
+        isVideo: isVideoFile(file),
+        previewUrl: URL.createObjectURL(file),
+      });
       showNotification('success', `📁 Tải lên thành công: ${file.name}`);
     } catch (err: any) {
+      // The post keeps the media it had.
+      setMediaSource(previousSource);
       showNotification('error', err.message || 'Lỗi khi tải lên file!');
     } finally {
       setIsUploading(false);
     }
+  };
+
+  const handleFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    // Choosing the same file again must count as a new choice.
+    e.target.value = '';
+    if (file) attachFile(file);
+  };
+
+  const isDraggingFile = useFileDrop((files) => {
+    if (files.length === 0) return;
+    if (isUploading || isPublishing) {
+      showNotification('error', 'Đang xử lý, hãy đợi xong rồi thả tệp.');
+      return;
+    }
+    if (showConfirmModal) {
+      showNotification('error', 'Hãy đóng hộp xác nhận trước khi đổi tệp.');
+      return;
+    }
+    if (files.length > 1) {
+      showNotification('error', 'Mỗi bài nhận một ảnh hoặc một video. Hãy thả từng tệp.');
+      return;
+    }
+    attachFile(files[0]);
+  });
+  const isDropTarget = isDraggingFile && !isUploading && !isPublishing && !showConfirmModal;
+
+  const removeMedia = () => {
+    setAttachedFile(null);
+    setMediaUrl('');
   };
 
   const handleUrlChange = (val: string) => {
@@ -237,6 +309,7 @@ function ComposerContent() {
         content: postContent,
         contentType,
         mediaUrls: mediaUrl ? [mediaUrl] : [],
+        mediaKeys: attachedFile ? [attachedFile.key] : [],
       };
 
       // THE KEY FIX: Send socialAccountIds!
@@ -262,7 +335,7 @@ function ComposerContent() {
       if (!isDraft) {
         setPostTitle('');
         setPostContent('');
-        setMediaUrl('');
+        removeMedia();
         setScheduledAt('');
         setSelectedAccountIds([]);
       }
@@ -530,11 +603,12 @@ function ComposerContent() {
 
             {/* Media Upload & URL Selector */}
             <div className="form-group">
-              <label className="form-label" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div className="form-label" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <span>Đính kèm hình ảnh / video</span>
-                {mediaUrl && (
+                {(mediaUrl || attachedFile) && !isUploading && (
                   <button 
-                    onClick={() => setMediaUrl('')}
+                    type="button"
+                    onClick={removeMedia}
                     style={{
                       background: 'transparent', border: 'none',
                       color: 'var(--color-error)', fontSize: '11px', fontWeight: 600,
@@ -544,13 +618,14 @@ function ComposerContent() {
                     <X size={12} /> Gỡ bỏ file
                   </button>
                 )}
-              </label>
+              </div>
 
               {/* Source Tab Selector */}
               <div style={{ display: 'flex', gap: '6px', marginBottom: '12px' }}>
                 <button
                   type="button"
                   onClick={() => { setMediaSource('upload'); setMediaUrl(''); }}
+                  disabled={isUploading}
                   style={{
                     flex: 1, padding: '10px', borderRadius: '10px',
                     border: mediaSource === 'upload' ? '2px solid var(--color-brand-primary)' : '1px solid var(--color-border)',
@@ -565,7 +640,8 @@ function ComposerContent() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => { setMediaSource('url'); setMediaUrl(''); }}
+                  onClick={() => { setMediaSource('url'); removeMedia(); }}
+                  disabled={isUploading}
                   style={{
                     flex: 1, padding: '10px', borderRadius: '10px',
                     border: mediaSource === 'url' ? '2px solid var(--color-brand-primary)' : '1px solid var(--color-border)',
@@ -580,58 +656,68 @@ function ComposerContent() {
                 </button>
               </div>
 
-              {/* Upload source zone */}
-              {mediaSource === 'upload' ? (
-                <div style={{
-                  border: '2px dashed var(--color-border)',
-                  borderRadius: '12px',
-                  padding: '24px',
-                  textAlign: 'center',
-                  background: 'var(--color-surface-1)',
-                  position: 'relative',
-                  cursor: 'pointer',
-                  transition: 'border-color 0.2s',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  gap: '8px'
-                }}
-                  onClick={() => document.getElementById('media-file-input')?.click()}
+              {/* Upload source zone — also the target shown while a file is dragged over the page */}
+              {mediaSource === 'upload' || isDropTarget ? (
+                <div
+                  aria-busy={isUploading}
+                  style={{
+                    border: `2px dashed ${isDropTarget ? 'var(--color-brand-primary)' : 'var(--color-border)'}`,
+                    borderRadius: '12px',
+                    padding: '24px',
+                    textAlign: 'center',
+                    background: isDropTarget ? 'var(--color-brand-glow)' : 'var(--color-surface-1)',
+                    position: 'relative',
+                    cursor: 'pointer',
+                    transition: 'border-color 0.2s, background 0.2s',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    gap: '8px'
+                  }}
+                  onClick={() => !isUploading && fileInputRef.current?.click()}
                 >
                   <input
-                    id="media-file-input"
+                    ref={fileInputRef}
                     type="file"
                     accept="image/*,video/*"
-                    onChange={handleFileUpload}
+                    onChange={handleFileInput}
+                    onClick={(e) => e.stopPropagation()}
                     style={{ display: 'none' }}
                   />
-                  {isUploading ? (
+                  {isDropTarget ? (
+                    <>
+                      <ImageIcon size={32} style={{ color: 'var(--color-brand-primary)' }} />
+                      <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-brand-primary)' }}>
+                        {attachedFile ? 'Thả để thay tệp đang đính kèm' : 'Thả để thêm vào bài'}
+                      </div>
+                    </>
+                  ) : isUploading ? (
                     <>
                       <span className="spinner" style={{ width: '28px', height: '28px' }} />
-                      <div style={{ fontSize: '13px', color: 'var(--color-text-secondary)', fontWeight: 600 }}>
+                      <div role="status" style={{ fontSize: '13px', color: 'var(--color-text-secondary)', fontWeight: 600 }}>
                         Đang tải file lên...
                       </div>
                     </>
-                  ) : mediaUrl ? (
+                  ) : attachedFile ? (
                     <>
-                      {mediaUrl.match(/\.(mp4|mov|avi|webm)$/i) ? (
-                        <video src={mediaUrl} style={{ maxWidth: '100%', maxHeight: '120px', borderRadius: '6px' }} controls onClick={(e) => e.stopPropagation()} />
+                      {attachedFile.isVideo ? (
+                        <video src={attachedFile.previewUrl} style={{ maxWidth: '100%', maxHeight: '120px', borderRadius: '6px' }} controls onClick={(e) => e.stopPropagation()} />
                       ) : (
-                        <img src={mediaUrl} alt="Preview" style={{ maxWidth: '100%', maxHeight: '120px', borderRadius: '6px', objectFit: 'contain' }} />
+                        <img src={attachedFile.previewUrl} alt={attachedFile.name} draggable={false} style={{ maxWidth: '100%', maxHeight: '120px', borderRadius: '6px', objectFit: 'contain' }} />
                       )}
-                      <div style={{ fontSize: '12px', color: 'var(--color-success)', fontWeight: 600 }}>
-                        ✓ Đã chọn file thành công! Click để chọn file khác
-                      </div>
+                      <button type="button" style={{ ...PICKER_BUTTON, fontSize: '12px', color: 'var(--color-success)', overflowWrap: 'anywhere' }}>
+                        ✓ {attachedFile.name}. Thả hoặc click để chọn tệp khác
+                      </button>
                     </>
                   ) : (
                     <>
                       <ImageIcon size={32} style={{ color: 'var(--color-text-muted)', opacity: 0.5 }} />
                       <div>
-                        <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--color-text-secondary)', marginBottom: '4px' }}>
+                        <button type="button" style={{ ...PICKER_BUTTON, fontSize: '13px', color: 'var(--color-text-secondary)', marginBottom: '4px' }}>
                           Kéo thả hoặc click để chọn Ảnh / Video
-                        </div>
+                        </button>
                         <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
-                          Hỗ trợ PNG, JPG, GIF, MP4, MOV tối đa 100MB
+                          Hỗ trợ PNG, JPG, GIF, MP4, MOV tối đa 100MB (TikTok 64MB)
                         </div>
                       </div>
                     </>
@@ -681,7 +767,7 @@ function ComposerContent() {
           <div style={{ display: 'flex', gap: 'var(--space-md)' }}>
             <button
               className="btn btn-primary btn-lg"
-              disabled={isPublishing || selectedAccountIds.length === 0}
+              disabled={isPublishing || isUploading || selectedAccountIds.length === 0}
               onClick={requestPublish}
               style={{ flex: 1, opacity: selectedAccountIds.length === 0 ? 0.5 : 1 }}
             >
@@ -697,7 +783,7 @@ function ComposerContent() {
             </button>
             <button
               className="btn btn-secondary"
-              disabled={isPublishing}
+              disabled={isPublishing || isUploading}
               onClick={() => handlePublish(true)}
             >
               <Save size={18} />
@@ -794,7 +880,7 @@ function ComposerContent() {
               </div>
 
               {/* Media placeholder */}
-              {mediaUrl && (
+              {(mediaUrl || attachedFile) && (
                 <div style={{
                   background: 'var(--color-surface-1)',
                   borderRadius: 'var(--radius-sm)',
@@ -1054,7 +1140,7 @@ function ComposerContent() {
               </button>
               <button
                 onClick={() => handlePublish(false)}
-                disabled={isPublishing}
+                disabled={isPublishing || isUploading}
                 style={{
                   flex: 2, padding: '12px',
                   background: scheduledAt

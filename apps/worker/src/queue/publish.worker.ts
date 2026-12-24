@@ -1,9 +1,8 @@
+import { createReadStream, openAsBlob } from 'node:fs';
 import { Worker, Job } from 'bullmq';
-import { PrismaClient } from '@prisma/client';
+import { MediaAsset, Platform, Post, PrismaClient, SocialAccount } from '@prisma/client';
 import IORedis from 'ioredis';
 import * as crypto from 'crypto';
-import * as fs from 'fs';
-import * as path from 'path';
 import axios from 'axios';
 import { 
   handleAll, 
@@ -18,6 +17,8 @@ import { sendAlert } from '../observability/alert';
 import { captureException } from '../observability/sentry';
 import { recordPublishJobFailure } from '../observability/metrics';
 import { resolveOwningWorkspace } from './resolve-workspace';
+import { claimSchedule } from './claim-schedule';
+import { MediaSource, requireVideoFile, toMediaSources, withLocalCopy } from './media-source';
 
 const QUEUE_NAME = 'publishing-queue';
 
@@ -213,6 +214,41 @@ const googleProjects = [
 ];
 let currentProjectIndex = 0;
 
+type PublishResult = { success: boolean; publishedPostId?: string; error?: string };
+
+async function publishPost(
+  post: Post & { mediaAssets: MediaAsset[] },
+  platform: Platform,
+  socialAccount: SocialAccount,
+): Promise<PublishResult> {
+  const accessToken = await ensureToken(socialAccount.id);
+  const media = toMediaSources(post.mediaAssets, post.workspaceId);
+  // Kiểm tra trước circuit breaker: tệp sai của một khách không được làm ngắt nền tảng của mọi khách.
+  if (platform !== 'facebook') requireVideoFile(media, platform);
+
+  logger.log(`Đang tiến hành đăng tải bài viết lên [${platform.toUpperCase()}] cho tài khoản ${socialAccount.displayName}...`);
+
+  if (accessToken.startsWith('mock_') || process.env.NODE_ENV === 'test') {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    return {
+      success: true,
+      publishedPostId: `${platform}_post_mock_${Math.random().toString(36).substring(7)}`,
+    };
+  }
+
+  // Thực thi an toàn qua Resilience wrapper
+  return executeResiliently<PublishResult>(platform, async () => {
+    if (platform === 'facebook') {
+      return await publishToFacebook(post.content, media, accessToken, socialAccount.platformAccountId);
+    } else if (platform === 'youtube') {
+      return await publishToYouTube(post.title || '', post.content, media, accessToken);
+    } else if (platform === 'tiktok') {
+      return await publishToTikTok(post.content, media, accessToken);
+    }
+    throw new Error(`Nền tảng ${platform} không được hỗ trợ`);
+  });
+}
+
 // Khởi chạy BullMQ Worker
 export function startPublishWorker() {
   const redisHost = process.env.REDIS_HOST || 'localhost';
@@ -326,41 +362,25 @@ export function startPublishWorker() {
 
       const { post, socialAccount, platform } = schedule;
 
-      // Cập nhật trạng thái sang 'publishing'
-      await prisma.schedule.update({
-        where: { id: scheduleId },
-        data: { status: 'publishing' },
-      });
+      // Nhận bài để đăng (chuyển sang 'publishing'), trừ khi giờ đăng đã được dời hoặc bài đã có job khác lo.
+      const plannedFor = job.data.scheduledAt ? new Date(job.data.scheduledAt) : undefined;
+      const isOwnRetry = job.attemptsMade > 0 || job.stalledCounter > 0;
+      if (!(await claimSchedule(prisma, scheduleId, plannedFor, isOwnRetry))) {
+        logger.log(`⏭️ Bỏ qua Job ${job.id}: Schedule ${scheduleId} đã được dời giờ hoặc đã xử lý.`);
+        return;
+      }
 
       try {
-        const accessToken = await ensureToken(socialAccount.id);
-        const mediaUrls = post.mediaAssets.map((asset) => asset.url);
-
-        logger.log(`Đang tiến hành đăng tải bài viết lên [${platform.toUpperCase()}] cho tài khoản ${socialAccount.displayName}...`);
-
-        let publishResult: { success: boolean; publishedPostId?: string; error?: string } = { success: false };
-
-        if (accessToken.startsWith('mock_') || process.env.NODE_ENV === 'test') {
-          await new Promise((resolve) => setTimeout(resolve, 1500));
-          publishResult = {
-            success: true,
-            publishedPostId: `${platform}_post_mock_${Math.random().toString(36).substring(7)}`,
-          };
-        } else {
-          // Thực thi an toàn qua Resilience wrapper
-          publishResult = await executeResiliently(platform, async () => {
-            if (platform === 'facebook') {
-              return await publishToFacebook(post.content, mediaUrls, accessToken, socialAccount.platformAccountId);
-            } else if (platform === 'youtube') {
-              return await publishToYouTube(post.title || '', post.content, mediaUrls, accessToken);
-            } else if (platform === 'tiktok') {
-              return await publishToTikTok(post.content, mediaUrls, accessToken);
-            }
-            throw new Error(`Nền tảng ${platform} không được hỗ trợ`);
-          });
-        }
+        // Lần thử trước đã đăng xong nhưng chưa ghi được vào database: chỉ ghi lại, không đăng lần nữa.
+        const publishResult: PublishResult = job.data.accepted
+          ? { success: true, ...job.data.accepted }
+          : await publishPost(post, platform, socialAccount);
 
         if (publishResult.success) {
+          await job
+            .updateData({ ...job.data, accepted: { publishedPostId: publishResult.publishedPostId } })
+            .catch((err: Error) => logger.warn(`⚠️ Chưa ghi được vào Redis rằng Job ${job.id} đã đăng: ${err.message}`));
+
           await prisma.schedule.update({
             where: { id: scheduleId },
             data: {
@@ -421,6 +441,9 @@ export function startPublishWorker() {
           throw new Error(publishResult.error || 'Lỗi không xác định khi đăng bài');
         }
       } catch (error: any) {
+        // Nền tảng đã nhận bài: giữ 'publishing' để không ai dời bài rồi đăng lại; lần thử sau chỉ ghi kết quả.
+        if (job.data.accepted) throw error;
+
         let errorMsg = error.message;
         if (error.response?.data?.error) {
           const fbErr = error.response.data.error;
@@ -456,7 +479,7 @@ export function startPublishWorker() {
 
   // Phân biệt một lần thử THẤT BẠI TẠM THỜI (sẽ được BullMQ thử lại theo backoff) với
   // THẤT BẠI CUỐI CÙNG (đã hết số lần thử cấu hình → điều kiện Dead-Letter).
-  // BullMQ phơi bày điều này qua job.attemptsMade so với job.opts.attempts.
+  // BullMQ chỉ đặt job.finishedOn khi không thử lại nữa (hết lượt, lỗi không thể thử lại, treo quá số lần).
   worker.on('failed', async (job, err) => {
     if (!job) {
       logger.error(`❌ Một job thất bại nhưng không có thông tin job: ${err?.message}`);
@@ -465,7 +488,7 @@ export function startPublishWorker() {
 
     const maxAttempts = job.opts.attempts ?? 1;
     const attemptsMade = job.attemptsMade ?? 0;
-    const isFinalFailure = attemptsMade >= maxAttempts;
+    const isFinalFailure = job.finishedOn !== undefined;
 
     if (!isFinalFailure) {
       // Thất bại tạm thời — BullMQ sẽ tự động thử lại theo cấu hình backoff.
@@ -570,95 +593,30 @@ export function startPublishWorker() {
   });
 }
 
-/**
- * Tìm đường dẫn file cục bộ từ media URL trong Worker
- */
-function getLocalFilePath(url: string): string | null {
-  if (!url.includes('/uploads/')) return null;
-  const filename = url.split('/uploads/').pop();
-  if (!filename) return null;
-
-  const pathsToTry = [
-    path.join(process.cwd(), 'uploads', filename), // API cwd
-    path.join(process.cwd(), '..', 'api', 'uploads', filename), // Worker dev cwd
-    path.resolve(__dirname, '..', '..', 'api', 'uploads', filename), // Built worker path 1
-    path.resolve(__dirname, '..', '..', '..', 'api', 'uploads', filename), // Built worker path 2
-    path.resolve(__dirname, '..', 'api', 'uploads', filename), // API built path
-    path.join('f:\\Ai Tools\\TOOL TỰ ĐỘNG ĐĂNG BÀI', 'apps', 'api', 'uploads', filename) // Ultimate hardcoded absolute path fallback
-  ];
-
-  for (const p of pathsToTry) {
-    if (fs.existsSync(p)) {
-      return p;
-    }
-  }
-  return null;
-}
-
-/**
- * Tải nội dung file cục bộ và chuyển đổi thành Blob để upload nhị phân trực tiếp lên Facebook Graph API từ Worker
- */
-async function getBlobFromUrl(url: string): Promise<Blob> {
-  const localPath = getLocalFilePath(url);
-  if (localPath) {
-    logger.log(`[Local Optimizer] Đọc trực tiếp file cục bộ tại: ${localPath}`);
-    const buffer = fs.readFileSync(localPath);
-    return new Blob([buffer]);
-  }
-
-  logger.log(`[HTTP Fetcher] Tải file từ xa: ${url}`);
-  const response = await axios.get(url, { responseType: 'arraybuffer' });
-  const buffer = Buffer.from(response.data);
-  return new Blob([buffer]);
-}
-
-/**
- * Tải nội dung file cục bộ và trả về Buffer (Hỗ trợ YouTube & TikTok từ Worker)
- */
-async function getBufferFromUrl(url: string): Promise<Buffer> {
-  const localPath = getLocalFilePath(url);
-  if (localPath) {
-    logger.log(`[Local Optimizer] Đọc trực tiếp file cục bộ tại: ${localPath}`);
-    return fs.readFileSync(localPath);
-  }
-
-  logger.log(`[HTTP Fetcher] Tải file từ xa: ${url}`);
-  const response = await axios.get(url, { responseType: 'arraybuffer' });
-  return Buffer.from(response.data);
-}
+/** Theo redirect buộc axios giữ cả tệp trong bộ nhớ để gửi lại; các API này không redirect khi tải lên. */
+const STREAMED_UPLOAD = { maxRedirects: 0, maxContentLength: Infinity, maxBodyLength: Infinity };
 
 /**
  * Facebook Graph API helper
  */
-async function publishToFacebook(content: string, mediaUrls: string[], token: string, pageId: string) {
+export async function publishToFacebook(content: string, media: MediaSource[], token: string, pageId: string) {
   const baseUrl = 'https://graph.facebook.com/v22.0';
   let response;
 
-  if (mediaUrls.length > 0) {
-    const isVideo = mediaUrls[0].match(/\.(mp4|mov|avi|webm)$/i);
+  if (media.length > 0) {
+    const [source] = media;
     const formData = new FormData();
     formData.append('access_token', token);
-
-    if (isVideo) {
-      formData.append('description', content);
-      if (mediaUrls[0].startsWith('http://localhost') || mediaUrls[0].includes('/uploads/')) {
-        logger.log(`Tải video cục bộ & upload nhị phân trực tiếp lên Facebook...`);
-        const blob = await getBlobFromUrl(mediaUrls[0]);
-        formData.append('source', blob, 'video.mp4');
-      } else {
-        formData.append('file_url', mediaUrls[0]);
-      }
-      response = await axios.post(`${baseUrl}/${pageId}/videos`, formData);
+    formData.append(source.isVideo ? 'description' : 'caption', content);
+    const endpoint = `${baseUrl}/${pageId}/${source.isVideo ? 'videos' : 'photos'}`;
+    if (source.kind === 'file') {
+      response = await withLocalCopy(source, async ({ path }) => {
+        formData.append('source', await openAsBlob(path, { type: source.mimeType }), source.name);
+        return axios.post(endpoint, formData, STREAMED_UPLOAD);
+      });
     } else {
-      formData.append('caption', content);
-      if (mediaUrls[0].startsWith('http://localhost') || mediaUrls[0].includes('/uploads/')) {
-        logger.log(`Tải ảnh cục bộ & upload nhị phân trực tiếp lên Facebook...`);
-        const blob = await getBlobFromUrl(mediaUrls[0]);
-        formData.append('source', blob, 'photo.jpg');
-      } else {
-        formData.append('url', mediaUrls[0]);
-      }
-      response = await axios.post(`${baseUrl}/${pageId}/photos`, formData);
+      formData.append(source.isVideo ? 'file_url' : 'url', source.url);
+      response = await axios.post(endpoint, formData);
     }
   } else {
     response = await axios.post(`${baseUrl}/${pageId}/feed`, {
@@ -690,7 +648,8 @@ async function publishToFacebook(content: string, mediaUrls: string[], token: st
 /**
  * YouTube API helper (Tích hợp Quota project rotation)
  */
-async function publishToYouTube(title: string, description: string, mediaUrls: string[], token: string) {
+export async function publishToYouTube(title: string, description: string, media: MediaSource[], token: string) {
+  const video = requireVideoFile(media, 'youtube');
   let attempts = 0;
   const maxProjectRetries = googleProjects.length;
 
@@ -704,43 +663,34 @@ async function publishToYouTube(title: string, description: string, mediaUrls: s
         status: { privacyStatus: 'public', selfDeclaredMadeForKids: false },
       };
 
-      // BƯỚC 1: Download video binary từ URL hoặc đọc trực tiếp từ ổ đĩa
-      const videoBuffer = await getBufferFromUrl(mediaUrls[0]);
-      const videoSize = videoBuffer.byteLength;
-      logger.log(`[Worker YouTube] Video size: ${(videoSize / 1024 / 1024).toFixed(2)} MB`);
+      const uploadResponse = await withLocalCopy(video, async ({ path, size }) => {
+        logger.log(`[Worker YouTube] Video size: ${(size / 1024 / 1024).toFixed(2)} MB`);
 
-      // BƯỚC 2: Khởi tạo Resumable Upload Session
-      const initResponse = await axios.post(
-        'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
-        metadata,
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json; charset=UTF-8',
-            'X-Upload-Content-Type': 'video/mp4',
-            'X-Upload-Content-Length': videoSize.toString(),
-          },
+        // BƯỚC 1: Khởi tạo Resumable Upload Session
+        const initResponse = await axios.post(
+          'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
+          metadata,
+          {
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json; charset=UTF-8',
+              'X-Upload-Content-Type': video.mimeType,
+              'X-Upload-Content-Length': size.toString(),
+            },
+          }
+        );
+
+        const uploadUrl = initResponse.headers['location'];
+        if (!uploadUrl) {
+          throw new Error('Google không trả về upload URL cho Resumable Upload');
         }
-      );
 
-      const uploadUrl = initResponse.headers['location'];
-      if (!uploadUrl) {
-        throw new Error('Google không trả về upload URL cho Resumable Upload');
-      }
-
-      // BƯỚC 3: Upload video binary
-      const uploadResponse = await axios.put(
-        uploadUrl,
-        videoBuffer,
-        {
-          headers: {
-            'Content-Type': 'video/mp4',
-            'Content-Length': videoSize.toString(),
-          },
-          maxContentLength: Infinity,
-          maxBodyLength: Infinity,
-        }
-      );
+        // BƯỚC 2: Upload video binary
+        return axios.put(uploadUrl, createReadStream(path), {
+          ...STREAMED_UPLOAD,
+          headers: { 'Content-Type': video.mimeType, 'Content-Length': size.toString() },
+        });
+      });
 
       return { success: true, publishedPostId: uploadResponse.data.id };
 
@@ -764,8 +714,19 @@ async function publishToYouTube(title: string, description: string, mediaUrls: s
 /**
  * TikTok API helper (Tích hợp Draft/Inbox mode fallback)
  */
-async function publishToTikTok(content: string, mediaUrls: string[], token: string) {
+export async function publishToTikTok(content: string, media: MediaSource[], token: string) {
+  const video = requireVideoFile(media, 'tiktok');
+  return withLocalCopy(video, ({ path, size }) => sendToTikTok(content, video.mimeType, path, size, token));
+}
+
+async function sendToTikTok(content: string, mimeType: string, path: string, videoSize: number, token: string) {
   const baseUrl = 'https://open.tiktokapis.com/v2';
+  const sourceInfo = {
+    source: 'FILE_UPLOAD',
+    video_size: videoSize,
+    chunk_size: videoSize,
+    total_chunk_count: 1,
+  };
   let resInit;
 
   try {
@@ -774,7 +735,7 @@ async function publishToTikTok(content: string, mediaUrls: string[], token: stri
       `${baseUrl}/post/publish/video/init/`,
       {
         post_info: { title: content.substring(0, 150), privacy_level: 'PUBLIC_TO_EVERYONE' },
-        source_info: { source: 'FILE_UPLOAD', video_size: 1024 * 1024 * 10, chunk_size: 1024 * 1024 * 10, total_chunk_count: 1 },
+        source_info: sourceInfo,
       },
       { headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' } }
     );
@@ -787,7 +748,7 @@ async function publishToTikTok(content: string, mediaUrls: string[], token: stri
       resInit = await axios.post(
         `${baseUrl}/post/publish/inbox/video/init/`,
         {
-          source_info: { source: 'FILE_UPLOAD', video_size: 1024 * 1024 * 10, chunk_size: 1024 * 1024 * 10, total_chunk_count: 1 },
+          source_info: sourceInfo,
         },
         { headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' } }
       );
@@ -799,11 +760,12 @@ async function publishToTikTok(content: string, mediaUrls: string[], token: stri
   const uploadUrl = resInit.data.data?.upload_url;
   const publishId = resInit.data.data?.publish_id;
 
-  const videoBuffer = await getBufferFromUrl(mediaUrls[0]);
-  await axios.put(uploadUrl, videoBuffer, {
+  await axios.put(uploadUrl, createReadStream(path), {
+    ...STREAMED_UPLOAD,
     headers: {
-      'Content-Type': 'video/mp4',
-      'Content-Range': `bytes 0-${videoBuffer.byteLength - 1}/${videoBuffer.byteLength}`,
+      'Content-Type': mimeType,
+      'Content-Length': videoSize.toString(),
+      'Content-Range': `bytes 0-${videoSize - 1}/${videoSize}`,
     },
   });
 
