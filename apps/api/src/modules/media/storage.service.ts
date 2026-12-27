@@ -4,6 +4,7 @@ import {
   PutObjectCommand,
   GetObjectCommand,
   HeadBucketCommand,
+  HeadObjectCommand,
   CreateBucketCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -133,6 +134,21 @@ export class StorageService {
       }),
     );
     return result.Body as Readable;
+  }
+
+  /**
+   * Type and size of a stored object, or null when it does not exist.
+   */
+  async headObject(key: string): Promise<{ contentType: string; size: number } | null> {
+    try {
+      const head = await this.client.send(
+        new HeadObjectCommand({ Bucket: this.bucket, Key: key }),
+      );
+      return { contentType: head.ContentType ?? '', size: head.ContentLength ?? 0 };
+    } catch (err: any) {
+      if (err?.$metadata?.httpStatusCode === 404) return null;
+      throw err;
+    }
   }
 
   /**

@@ -18,6 +18,8 @@
  * 6.6 (CORS allowlist / external URLs from config). Implements Property 4.
  */
 
+import { authMode, izziConfig } from './auth-mode';
+
 /**
  * Roles an Application_Service can load config for. `api` is loaded via
  * `loadConfig`; `worker` is loaded via `loadWorkerConfig`. Both share the
@@ -140,6 +142,15 @@ function assertRequiredConfig(env: NodeJS.ProcessEnv, role: ConfigRole): void {
   const encryptionKey = env.ENCRYPTION_KEY;
   if (!isAbsentOrEmpty(encryptionKey) && !ENCRYPTION_KEY_HEX.test(encryptionKey)) {
     errors.push('Invalid Required_Config_Variable: ENCRYPTION_KEY must be 64 hexadecimal characters (32 bytes)');
+  }
+
+  // Izzi sign-in is the only way in when it is on, so its settings are as required as the rest.
+  if (role === 'api') {
+    try {
+      if (authMode(env) === 'izzi') izziConfig(env);
+    } catch (err) {
+      errors.push((err as Error).message);
+    }
   }
 
   if (errors.length > 0) {

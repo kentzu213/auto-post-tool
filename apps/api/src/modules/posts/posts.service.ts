@@ -1,10 +1,17 @@
-import { Injectable, Logger, BadRequestException } from '@nestjs/common';
+import { Injectable, Logger, BadRequestException, ConflictException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SchedulerService } from '../scheduler/scheduler.service';
+import { StorageService } from '../media/storage.service';
 import { TenantScopeService } from '../auth/authorization/tenant-scope.service';
 import { CreatePostDto, ContentType } from './dto/create-post.dto';
 import { UpdatePostDto } from './dto/update-post.dto';
-import { PostStatus, Platform } from '@prisma/client';
+import { PostStatus, Platform, Prisma } from '@prisma/client';
+
+const VIDEO_FILE = /\.(mp4|mov|avi|webm)$/i;
+const MAX_MEDIA_KEY_LENGTH = 1024;
+const TIKTOK_MAX_VIDEO_BYTES = 64 * 1024 * 1024;
+
+type NewMediaAsset = Omit<Prisma.MediaAssetCreateManyInput, 'postId'>;
 
 @Injectable()
 export class PostsService {
@@ -14,6 +21,7 @@ export class PostsService {
     private readonly prisma: PrismaService,
     private readonly schedulerService: SchedulerService,
     private readonly tenantScope: TenantScopeService,
+    private readonly storage: StorageService,
   ) {}
 
   /**
@@ -66,12 +74,16 @@ export class PostsService {
       });
     }
 
-    // 2. Xác định trạng thái ban đầu của bài viết
-    const initialStatus: PostStatus = dto.scheduledAt
-      ? PostStatus.scheduled
-      : dto.socialAccountIds && dto.socialAccountIds.length > 0
-        ? PostStatus.publishing
-        : PostStatus.draft;
+    const media = await this.resolveMedia(workspaceId, dto);
+
+    // 2. Xác định trạng thái ban đầu của bài viết. Chưa chọn kênh thì không có gì để đăng,
+    //    nên bài vẫn là nháp dù đã có ngày dự kiến.
+    const hasChannel = !!dto.socialAccountIds && dto.socialAccountIds.length > 0;
+    const initialStatus: PostStatus = !hasChannel
+      ? PostStatus.draft
+      : dto.scheduledAt
+        ? PostStatus.scheduled
+        : PostStatus.publishing;
 
     // 3. Tạo Post + MediaAssets + Schedules trong 1 transaction
     const result = await this.prisma.$transaction(async (tx) => {
@@ -88,14 +100,9 @@ export class PostsService {
       });
 
       // Tạo MediaAssets nếu có
-      if (dto.mediaUrls && dto.mediaUrls.length > 0) {
+      if (media.length > 0) {
         await tx.mediaAsset.createMany({
-          data: dto.mediaUrls.map((url, index) => ({
-            postId: post.id,
-            url,
-            type: url.match(/\.(mp4|mov|avi|webm)$/i) ? 'video' : 'image',
-            key: `uploads/${workspaceId}/${post.id}/media_${index}`,
-          })),
+          data: media.map((asset) => ({ ...asset, postId: post.id })),
         });
       }
 
@@ -107,6 +114,7 @@ export class PostsService {
           where: { id: { in: dto.socialAccountIds }, workspaceId },
           select: { id: true, platform: true },
         });
+        this.assertMediaFitsChannels(media, accounts);
 
         const scheduledAt = dto.scheduledAt ? new Date(dto.scheduledAt) : new Date();
 
@@ -249,35 +257,131 @@ export class PostsService {
       );
     }
 
-    // Cập nhật bài viết
-    const updated = await this.prisma.post.update({
-      where: { id },
-      data: {
-        ...(dto.title !== undefined && { title: dto.title }),
-        ...(dto.content !== undefined && { content: dto.content }),
-        ...(dto.campaignId !== undefined && { campaignId: dto.campaignId }),
-        ...(dto.scheduledAt !== undefined && { scheduledAt: new Date(dto.scheduledAt) }),
-      },
+    const newTime = dto.scheduledAt ? new Date(dto.scheduledAt) : null;
+    // So với cả giờ của từng kênh: bài dời trước bản này chỉ đổi giờ hiển thị, kênh vẫn giữ giờ cũ.
+    const channels = await this.prisma.schedule.findMany({
+      where: { postId: id },
+      select: { platform: true, scheduledAt: true },
+    });
+    const isMoving =
+      newTime !== null &&
+      [post, ...channels].some(({ scheduledAt }) => scheduledAt?.getTime() !== newTime.getTime());
+    if (isMoving && newTime.getTime() <= Date.now()) {
+      throw new BadRequestException('Không thể dời bài về thời gian đã qua.');
+    }
+    const isReplacingMedia = dto.mediaUrls !== undefined || dto.mediaKeys !== undefined;
+    const media = isReplacingMedia ? await this.resolveMedia(workspaceId, dto) : [];
+    if (isReplacingMedia) this.assertMediaFitsChannels(media, channels);
+
+    // Bài, lịch của từng kênh và media đổi cùng nhau hoặc không đổi gì.
+    const moved = await this.prisma.$transaction(async (tx) => {
+      const movedSchedules = isMoving ? await this.moveSchedules(tx, id, newTime) : [];
+
+      await tx.post.update({
+        where: { id },
+        data: {
+          ...(dto.title !== undefined && { title: dto.title }),
+          ...(dto.content !== undefined && { content: dto.content }),
+          ...(dto.campaignId !== undefined && { campaignId: dto.campaignId }),
+          ...(isMoving && { scheduledAt: newTime }),
+          ...(movedSchedules.length > 0 &&
+            post.status === PostStatus.failed && { status: PostStatus.scheduled }),
+        },
+      });
+
+      if (isReplacingMedia) {
+        await tx.mediaAsset.deleteMany({ where: { postId: id } });
+        if (media.length > 0) {
+          await tx.mediaAsset.createMany({ data: media.map((asset) => ({ ...asset, postId: id })) });
+        }
+      }
+      return movedSchedules;
     });
 
-    // Cập nhật mediaAssets nếu có thay đổi
-    if (dto.mediaUrls !== undefined) {
-      // Xóa media cũ và tạo mới
-      await this.prisma.mediaAsset.deleteMany({ where: { postId: id } });
-      if (dto.mediaUrls.length > 0) {
-        await this.prisma.mediaAsset.createMany({
-          data: dto.mediaUrls.map((url, index) => ({
-            postId: id,
-            url,
-            type: url.match(/\.(mp4|mov|avi|webm)$/i) ? 'video' : 'image',
-            key: `uploads/${post.workspaceId}/${id}/media_${index}`,
-          })),
-        });
+    for (const schedule of moved) {
+      try {
+        await this.schedulerService.movePublishJob(schedule.id, schedule.scheduledAt, newTime!);
+      } catch (error: any) {
+        // Database đã đổi và là nguồn đúng: outboxSweeper sẽ nạp lại job trước giờ đăng.
+        this.logger.error(`Chưa dời được job của Schedule ${schedule.id}: ${error.message}`);
       }
     }
 
     this.logger.log(`✅ Bài viết ${id} đã cập nhật thành công.`);
     return this.findOne(workspaceId, id);
+  }
+
+  /**
+   * Dời giờ của mọi kênh trong bài và trả về giờ cũ của từng kênh. Điều kiện trạng thái nằm ngay
+   * trong câu UPDATE nên không thể chen vào giữa lúc worker đang nhận bài để đăng.
+   */
+  private async moveSchedules(tx: Prisma.TransactionClient, postId: string, to: Date) {
+    const schedules = (
+      await tx.schedule.findMany({ where: { postId }, select: { id: true, scheduledAt: true } })
+    ).map(({ id, scheduledAt }) => ({ id, scheduledAt }));
+    if (schedules.length === 0) return [];
+
+    const { count } = await tx.schedule.updateMany({
+      where: { postId, status: { in: [PostStatus.scheduled, PostStatus.failed] } },
+      data: { scheduledAt: to, status: PostStatus.scheduled, errorLog: null },
+    });
+    if (count !== schedules.length) {
+      throw new ConflictException(
+        'Bài đang được đăng hoặc đã đăng ở ít nhất một kênh nên không dời được nữa.',
+      );
+    }
+    return schedules;
+  }
+
+  /**
+   * Tệp đã tải lên được lưu theo mã trong kho; link ngoài chỉ được ghi lại để nền tảng tự tải.
+   * Mã phải thuộc workspace này và tệp phải có thật.
+   */
+  private async resolveMedia(
+    workspaceId: string,
+    dto: Pick<CreatePostDto, 'mediaKeys' | 'mediaUrls'>,
+  ): Promise<NewMediaAsset[]> {
+    const files: NewMediaAsset[] = [];
+    for (const key of dto.mediaKeys ?? []) {
+      const isOwnKey =
+        key.startsWith(`${workspaceId}/`) && !key.includes('..') && key.length <= MAX_MEDIA_KEY_LENGTH;
+      const stored = isOwnKey ? await this.storage.headObject(key) : null;
+      if (!stored) {
+        throw new BadRequestException('Không tìm thấy tệp đính kèm. Hãy tải tệp lên lại.');
+      }
+      const isVideo = stored.contentType.startsWith('video/') || VIDEO_FILE.test(key);
+      files.push({
+        key,
+        url: '',
+        type: isVideo ? 'video' : 'image',
+        // Trình duyệt không nhận ra loại tệp thì gửi octet-stream; để trống cho worker dùng loại mặc định.
+        mimeType: /^(image|video)\//.test(stored.contentType) ? stored.contentType : null,
+        sizeBytes: stored.size,
+      });
+    }
+
+    const links = (dto.mediaUrls ?? []).map((address) => {
+      const url = new URL(address);
+      return { key: '', url: url.href, type: VIDEO_FILE.test(url.pathname) ? 'video' : 'image' };
+    });
+    return [...files, ...links];
+  }
+
+  /** Báo ngay lúc soạn thay vì để bài hỏng vào giờ đăng. Worker kiểm lại cùng điều kiện này. */
+  private assertMediaFitsChannels(media: NewMediaAsset[], channels: Array<{ platform: Platform }>) {
+    const platforms = channels.map(({ platform }) => platform);
+    const needsVideo = platforms.some((p) => p === Platform.youtube || p === Platform.tiktok);
+    const [attached] = media;
+    if (needsVideo && !(attached?.key && attached.type === 'video')) {
+      throw new BadRequestException(
+        'YouTube và TikTok cần một video tải lên từ máy. Hãy thêm video hoặc bỏ chọn các kênh đó.',
+      );
+    }
+    if (platforms.includes(Platform.tiktok) && (attached?.sizeBytes ?? 0) > TIKTOK_MAX_VIDEO_BYTES) {
+      throw new BadRequestException(
+        'TikTok chỉ nhận video tối đa 64MB. Hãy nén video hoặc bỏ chọn kênh TikTok.',
+      );
+    }
   }
 
   /**

@@ -20,6 +20,11 @@ export interface CredentialOutput {
   updatedAt: Date;
 }
 
+function publicCallback(platform: string): string | undefined {
+  const base = process.env.PUBLIC_APP_URL?.trim();
+  return base ? `${new URL(base).origin}/api/social-auth/callback/${platform}` : undefined;
+}
+
 /**
  * Service quản lý API credentials cho các Social Providers.
  * 
@@ -52,10 +57,13 @@ export class CredentialsService {
   };
 
   // ⚠️ Defaults chỉ dùng khi .env không set. TikTok BẮT BUỘC HTTPS — luôn set TIKTOK_REDIRECT_URI trong .env
+  // PUBLIC_APP_URL là địa chỉ khách mở app; provider phải quay về đúng địa chỉ đó.
   private readonly DEFAULT_REDIRECT_URIS: Record<string, string> = {
-    facebook: 'http://localhost:3001/social-auth/callback/facebook',
-    youtube: 'http://localhost:3001/social-auth/callback/youtube',
-    tiktok: process.env.TIKTOK_REDIRECT_URI || 'https://localhost:3001/social-auth/callback/tiktok',
+    facebook: publicCallback('facebook') ?? 'http://localhost:3001/social-auth/callback/facebook',
+    youtube: publicCallback('youtube') ?? 'http://localhost:3001/social-auth/callback/youtube',
+    tiktok:
+      process.env.TIKTOK_REDIRECT_URI ||
+      (publicCallback('tiktok') ?? 'https://localhost:3001/social-auth/callback/tiktok'),
   };
 
   constructor(
@@ -108,16 +116,13 @@ export class CredentialsService {
   async saveCredentials(workspaceId: string, input: CredentialInput): Promise<CredentialOutput> {
     const redirectUri = input.redirectUri || this.DEFAULT_REDIRECT_URIS[input.platform];
 
-    // Ensure workspace exists (auto-provision for demo/dev)
-    const validWorkspaceId = await this.ensureWorkspace(workspaceId);
-
     const encryptedClientId = this.crypto.encrypt(input.clientId);
     const encryptedClientSecret = this.crypto.encrypt(input.clientSecret);
 
     const credential = await this.prisma.providerCredential.upsert({
       where: {
         workspaceId_platform: {
-          workspaceId: validWorkspaceId,
+          workspaceId,
           platform: input.platform,
         },
       },
@@ -128,7 +133,7 @@ export class CredentialsService {
         isActive: true,
       },
       create: {
-        workspaceId: validWorkspaceId,
+        workspaceId,
         platform: input.platform,
         clientId: encryptedClientId,
         clientSecret: encryptedClientSecret,
@@ -191,40 +196,5 @@ export class CredentialsService {
   private maskString(str: string): string {
     if (str.length <= 4) return '••••';
     return '••••••' + str.slice(-4);
-  }
-
-  /**
-   * Đảm bảo workspace tồn tại — tạo demo workspace nếu cần (cho dev/demo)
-   */
-  private async ensureWorkspace(workspaceId: string): Promise<string> {
-    const existing = await this.prisma.workspace.findUnique({
-      where: { id: workspaceId },
-    });
-
-    if (existing) return workspaceId;
-
-    this.logger.log(`[ensureWorkspace] Workspace "${workspaceId}" chưa tồn tại. Tạo Demo...`);
-
-    let demoUser = await this.prisma.user.findUnique({
-      where: { email: 'demo@autopost.local' },
-    });
-
-    if (!demoUser) {
-      const bcrypt = await import('bcrypt');
-      const hashedPassword = await bcrypt.hash('demo123456', 10);
-      demoUser = await this.prisma.user.create({
-        data: { email: 'demo@autopost.local', password: hashedPassword, name: 'Demo User' },
-      });
-    }
-
-    const workspace = await this.prisma.workspace.create({
-      data: { name: 'Demo Workspace', ownerId: demoUser.id },
-    });
-
-    await this.prisma.teamMember.create({
-      data: { workspaceId: workspace.id, userId: demoUser.id, role: 'owner' },
-    });
-
-    return workspace.id;
   }
 }

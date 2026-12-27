@@ -14,10 +14,12 @@
 #          read from the JSONL audit log written by the deploy workflow (task 12.3)
 #          at ${DEPLOY_AUDIT_LOG:-/var/log/autopost/deploys.jsonl}.
 #        If neither yields a SHA the script aborts with a clear error.
-#   2. Re-deploy api/web/worker at PREV_SHA (Req 10.3): point those three services at
-#        ghcr.io/<owner>/autopost-{api,web,worker}:sha-<PREV_SHA> via a generated Compose
+#   2. Re-deploy api/web at PREV_SHA (Req 10.3): point those services at
+#        ghcr.io/<owner>/autopost-{api,web}:sha-<PREV_SHA> via a generated Compose
 #        OVERRIDE file, then `docker compose pull` + `up -d --no-build` for them only.
 #        Data services (postgres/redis/minio) and Caddy are left running untouched.
+#        The worker stays too: it was deployed first and understands the previous api's
+#        jobs, while a previous worker may publish the new api's posts twice.
 #        NO destructive DB step is run: migrations are forward-only + backward-compatible,
 #        so a prior image's schema is a subset of what is already applied (Req 10.4, Req 7.2).
 #   3. Wait until the rolled-back artifact is actually serving (Req 10.3): poll
@@ -38,9 +40,12 @@
 #   IMAGE_PREFIX             image name prefix     (default: autopost  -> autopost-api,…)
 #   TARGET_ENV               env to match in the audit log (default: production)
 #   DEPLOY_AUDIT_LOG         JSONL audit log path  (default: /var/log/autopost/deploys.jsonl)
+#   ROLLBACK_SERVICES        services to roll back (default: "api web"). Name the worker only
+#                            when the worker itself is broken; see docs/ROLLBACK.md
 #   COMPOSE_FILE             prod compose file     (default: <repo>/docker-compose.prod.yml)
 #   DOCKER_COMPOSE           compose command       (default: "docker compose")
-#   API_HEALTH_URL           base API URL to poll  (default: http://localhost:3001)
+#   API_HEALTH_URL           base API URL to poll  (default: ask inside the api container, because
+#                            the prod stack publishes no api port on the host)
 #   ROLLBACK_TIMEOUT_SECONDS overall poll timeout  (default: 180)
 #   ROLLBACK_POLL_INTERVAL   seconds between polls  (default: 5)
 #
@@ -58,9 +63,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PREV_SHA="${1:-}"
 IMAGE_PREFIX="${IMAGE_PREFIX:-autopost}"
 TARGET_ENV="${TARGET_ENV:-production}"
+ROLLBACK_SERVICES="${ROLLBACK_SERVICES:-api web}"
 DEPLOY_AUDIT_LOG="${DEPLOY_AUDIT_LOG:-/var/log/autopost/deploys.jsonl}"
 COMPOSE_FILE="${COMPOSE_FILE:-${REPO_ROOT}/docker-compose.prod.yml}"
-API_HEALTH_URL="${API_HEALTH_URL:-http://localhost:3001}"
+API_HEALTH_URL="${API_HEALTH_URL:-}"
 ROLLBACK_TIMEOUT_SECONDS="${ROLLBACK_TIMEOUT_SECONDS:-180}"
 ROLLBACK_POLL_INTERVAL="${ROLLBACK_POLL_INTERVAL:-5}"
 # Compose CLI is a multi-word command ("docker compose"); keep it splittable.
@@ -122,6 +128,16 @@ json_str_field() {
   fi
 }
 
+# api_get PATH — print the running api's answer; fails when it is unreachable or not 2xx.
+api_get() {
+  if [ -n "$API_HEALTH_URL" ]; then
+    curl -fsS -m 5 "${API_HEALTH_URL}$1"
+  else
+    # shellcheck disable=SC2086
+    $DOCKER_COMPOSE -f "$COMPOSE_FILE" exec -T api curl -fsS -m 5 "http://localhost:3001$1" </dev/null
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # Resolve the currently-running commit (best-effort) so the audit-log fallback
 # can avoid "rolling back" to the artifact that is already live. If the API is
@@ -129,7 +145,7 @@ json_str_field() {
 # plain last-success entry — which is why passing PREV_SHA explicitly is primary.
 # ---------------------------------------------------------------------------
 current_running_sha() {
-  body="$(curl -fsS -m 5 "${API_HEALTH_URL}/version" 2>/dev/null || true)"
+  body="$(api_get /version 2>/dev/null || true)"
   [ -n "$body" ] || return 0
   json_str_field commit "$body"
 }
@@ -137,8 +153,8 @@ current_running_sha() {
 # ---------------------------------------------------------------------------
 # Audit-log fallback (Req 10.2) — last successful deploy for TARGET_ENV.
 # Expected per-line Deploy_Audit_Record fields (written by task 12.3):
-#   {"commit":"<sha>","semver":"x.y.z","env":"production","timestamp":"…","result":"success",…}
-# We scan in file order and keep the LAST entry whose env matches and result=="success",
+#   {"commitSha":"<sha>","semver":"x.y.z","environment":"production","timestamp":"…","result":"success",…}
+# We scan in file order and keep the LAST entry whose environment matches and result=="success",
 # skipping the currently-running commit when known.
 # ---------------------------------------------------------------------------
 resolve_from_audit_log() {
@@ -152,8 +168,8 @@ resolve_from_audit_log() {
   while IFS= read -r line || [ -n "$line" ]; do
     [ -n "$line" ] || continue
     result="$(json_str_field result "$line")"
-    env="$(json_str_field env "$line")"
-    commit="$(json_str_field commit "$line")"
+    env="$(json_str_field environment "$line")"
+    commit="$(json_str_field commitSha "$line")"
     [ "$result" = "success" ] || continue
     [ "$env" = "$TARGET_ENV" ] || continue
     [ -n "$commit" ] || continue
@@ -168,42 +184,34 @@ resolve_from_audit_log() {
 }
 
 # ---------------------------------------------------------------------------
-# Re-deploy (Req 10.3) — generate a Compose override that pins api/web/worker to
-# the GHCR sha-tagged images, then pull + recreate ONLY those three services.
+# Re-deploy (Req 10.3) — generate a Compose override that pins ROLLBACK_SERVICES to
+# the GHCR sha-tagged images, then pull + recreate ONLY those services.
 # --no-build guarantees the published image is used rather than a source rebuild.
 # ---------------------------------------------------------------------------
 redeploy_at_sha() {
   sha="$1"
-  api_ref="ghcr.io/${GHCR_OWNER}/${IMAGE_PREFIX}-api:sha-${sha}"
-  web_ref="ghcr.io/${GHCR_OWNER}/${IMAGE_PREFIX}-web:sha-${sha}"
-  worker_ref="ghcr.io/${GHCR_OWNER}/${IMAGE_PREFIX}-worker:sha-${sha}"
 
   OVERRIDE_FILE="$(mktemp "${TMPDIR:-/tmp}/autopost-rollback.XXXXXX.yml")"
-  cat > "$OVERRIDE_FILE" <<EOF
-# Generated by scripts/rollback.sh — pins api/web/worker to the rollback target SHA.
-# Merged over docker-compose.prod.yml so the prod topology is otherwise unchanged.
-services:
-  api:
-    image: ${api_ref}
-  web:
-    image: ${web_ref}
-  worker:
-    image: ${worker_ref}
-EOF
+  {
+    echo "# Generated by scripts/rollback.sh — pins the services below to the rollback target SHA."
+    echo "# Merged over docker-compose.prod.yml so the prod topology is otherwise unchanged."
+    echo "services:"
+    for service in $ROLLBACK_SERVICES; do
+      echo "  ${service}:"
+      echo "    image: ghcr.io/${GHCR_OWNER}/${IMAGE_PREFIX}-${service}:sha-${sha}"
+    done
+  } > "$OVERRIDE_FILE"
 
-  log "rolling back to:"
-  log "  ${api_ref}"
-  log "  ${web_ref}"
-  log "  ${worker_ref}"
+  log "rolling back to sha-${sha}: ${ROLLBACK_SERVICES}"
 
-  # $DOCKER_COMPOSE is intentionally word-split ("docker compose").
-  # shellcheck disable=SC2086
+  # $DOCKER_COMPOSE and $ROLLBACK_SERVICES are intentionally word-split.
   log "pulling rollback images from GHCR…"
-  $DOCKER_COMPOSE -f "$COMPOSE_FILE" -f "$OVERRIDE_FILE" pull api web worker
-
   # shellcheck disable=SC2086
-  log "recreating api/web/worker at the rollback SHA (no rebuild, no migrate)…"
-  $DOCKER_COMPOSE -f "$COMPOSE_FILE" -f "$OVERRIDE_FILE" up -d --no-build api web worker
+  $DOCKER_COMPOSE -f "$COMPOSE_FILE" -f "$OVERRIDE_FILE" pull $ROLLBACK_SERVICES
+
+  log "recreating ${ROLLBACK_SERVICES} at the rollback SHA (no rebuild, no migrate)…"
+  # shellcheck disable=SC2086
+  $DOCKER_COMPOSE -f "$COMPOSE_FILE" -f "$OVERRIDE_FILE" up -d --no-build --no-deps $ROLLBACK_SERVICES
 }
 
 # ---------------------------------------------------------------------------
@@ -212,18 +220,16 @@ EOF
 wait_for_rollback() {
   sha="$1"
   deadline=$(( $(date +%s) + ROLLBACK_TIMEOUT_SECONDS ))
-  log "waiting for ${API_HEALTH_URL} to report commit=${sha} and /health/ready=200 (timeout ${ROLLBACK_TIMEOUT_SECONDS}s)"
+  log "waiting for the api to report commit=${sha} and /health/ready=200 (timeout ${ROLLBACK_TIMEOUT_SECONDS}s)"
 
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    version_body="$(curl -fsS -m 5 "${API_HEALTH_URL}/version" 2>/dev/null || true)"
-    live_commit="$(json_str_field commit "$version_body")"
-    ready_code="$(curl -s -o /dev/null -m 5 -w '%{http_code}' "${API_HEALTH_URL}/health/ready" 2>/dev/null || printf '000')"
+    live_commit="$(json_str_field commit "$(api_get /version 2>/dev/null || true)")"
 
-    if [ "$live_commit" = "$sha" ] && [ "$ready_code" = "200" ]; then
+    if [ "$live_commit" = "$sha" ] && api_get /health/ready >/dev/null 2>&1; then
       log "rollback verified: /version.commit=${live_commit}, /health/ready=200"
       return 0
     fi
-    log "not ready yet (commit='${live_commit:-?}', ready=${ready_code}); retrying in ${ROLLBACK_POLL_INTERVAL}s…"
+    log "not ready yet (commit='${live_commit:-?}'); retrying in ${ROLLBACK_POLL_INTERVAL}s…"
     sleep "$ROLLBACK_POLL_INTERVAL"
   done
 
@@ -271,10 +277,14 @@ main() {
   # 3) Re-deploy at the target SHA (no destructive DB step — Req 10.4).
   redeploy_at_sha "$PREV_SHA"
 
-  # 4) Wait until the rolled-back artifact is the one serving (Req 10.3).
-  wait_for_rollback "$PREV_SHA"
+  # 4) Wait until the rolled-back artifact is the one serving (Req 10.3). Only the api
+  #    reports its commit.
+  case " ${ROLLBACK_SERVICES} " in
+    *" api "*) wait_for_rollback "$PREV_SHA" ;;
+    *) log "not verified: check with '${DOCKER_COMPOSE} -f ${COMPOSE_FILE} ps ${ROLLBACK_SERVICES}'" ;;
+  esac
 
-  log "ROLLBACK COMPLETE — production is serving commit ${PREV_SHA}"
+  log "ROLLBACK COMPLETE — ${ROLLBACK_SERVICES} at commit ${PREV_SHA}"
 }
 
 main "$@"

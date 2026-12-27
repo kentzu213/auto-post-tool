@@ -10,14 +10,18 @@ import * as crypto from 'crypto';
  * `workspaceId` is encoded into a signed token instead of being sent in clear.
  *
  * Format: `base64url(payload) + '.' + base64url(hmacSHA256(payload, secret))`
- * where `payload = JSON.stringify({ workspaceId, nonce, iat })`.
+ * where `payload = JSON.stringify({ workspaceId, platform, nonce, iat })`.
  *
  * The signing secret is read from env (`OAUTH_STATE_SECRET`, falling back to the
  * existing `JWT_SECRET`); it is never hardcoded.
  */
 
+/** A connect link has to be finished within this time. */
+export const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+
 export interface OAuthStatePayload {
   workspaceId: string;
+  platform?: string;
   nonce: string;
   iat: number;
 }
@@ -44,9 +48,10 @@ function computeSignature(payloadB64: string, secret: string): string {
  * Build a signed OAuth `state` encoding the active workspace.
  * Throws if no signing secret is configured (connect should fail loudly).
  */
-export function signOAuthState(workspaceId: string): string {
+export function signOAuthState(workspaceId: string, platform?: string): string {
   const payload: OAuthStatePayload = {
     workspaceId,
+    platform,
     nonce: crypto.randomBytes(16).toString('base64url'),
     iat: Date.now(),
   };
@@ -57,12 +62,12 @@ export function signOAuthState(workspaceId: string): string {
 
 /**
  * Verify a signed OAuth `state` and extract its workspace.
- * Returns `null` for any absent/malformed/tampered/unsigned value so the
+ * Returns `null` for any absent/malformed/tampered/unsigned/expired value so the
  * caller can reject the request — never trust a raw, unverified value.
  */
 export function verifyOAuthState(
   state: string,
-): { workspaceId: string; nonce: string } | null {
+): { workspaceId: string; platform?: string; nonce: string } | null {
   if (!state || typeof state !== 'string') return null;
 
   const parts = state.split('.');
@@ -95,7 +100,13 @@ export function verifyOAuthState(
     if (!payload || typeof payload.workspaceId !== 'string' || !payload.workspaceId) {
       return null;
     }
-    return { workspaceId: payload.workspaceId, nonce: payload.nonce };
+    const age = Date.now() - payload.iat;
+    if (!(age >= 0 && age <= OAUTH_STATE_TTL_MS)) return null;
+    return {
+      workspaceId: payload.workspaceId,
+      platform: payload.platform,
+      nonce: payload.nonce,
+    };
   } catch {
     return null;
   }

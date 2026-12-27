@@ -135,13 +135,9 @@ export default function AccountsPage() {
 
   useEffect(() => {
     fetchAccounts();
-    // Handle OAuth redirect params
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('auth_success') === 'true') {
-      showNotification('success', `🎉 Liên kết thành công!`);
-      window.history.replaceState({}, document.title, window.location.pathname);
-      fetchAccounts();
-    }
+    // Connecting finishes in another window, so refresh the list when people come back.
+    window.addEventListener('focus', fetchAccounts);
+    return () => window.removeEventListener('focus', fetchAccounts);
   }, []);
 
   const fetchAccounts = async () => {
@@ -185,7 +181,9 @@ export default function AccountsPage() {
         { workspaceId }
       );
       if (res.redirectUrl) {
-        window.location.href = res.redirectUrl;
+        // Always a separate window: inside Izzi AI this opens the person's own browser.
+        window.open(res.redirectUrl, '_blank', 'noopener,noreferrer');
+        showNotification('info', 'Hoàn tất kết nối trong trình duyệt vừa mở, rồi quay lại đây.');
       } else {
         showNotification('error', 'Không lấy được URL kết nối OAuth.');
       }

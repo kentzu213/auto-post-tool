@@ -13,7 +13,8 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
 
   // Auth pages don't need sidebar
-  const isAuthPage = pathname.startsWith('/login') || pathname.startsWith('/auth');
+  const isAuthPage =
+    pathname.startsWith('/login') || pathname.startsWith('/auth') || pathname.startsWith('/izzi');
 
   if (isAuthPage) {
     return (

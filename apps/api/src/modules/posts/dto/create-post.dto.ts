@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsArray, IsEnum, IsDateString, IsNotEmpty, MaxLength } from 'class-validator';
+import { IsString, IsOptional, IsArray, IsEnum, IsDateString, IsNotEmpty, IsUrl, MaxLength } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { ContentType } from '@prisma/client';
 export { ContentType };
@@ -26,13 +26,22 @@ export class CreatePostDto {
   campaignId?: string;
 
   @ApiPropertyOptional({
-    description: 'Danh sách URL media đính kèm (ảnh/video)',
-    example: ['https://cdn.example.com/video.mp4'],
+    description: 'Link công khai (https) tới ảnh. Nền tảng tự tải; máy chủ này không tải link của người dùng',
+    example: ['https://cdn.example.com/photo.jpg'],
+  })
+  @IsOptional()
+  @IsArray()
+  @IsUrl({ protocols: ['https'], require_protocol: true }, { each: true })
+  mediaUrls?: string[];
+
+  @ApiPropertyOptional({
+    description: 'Mã tệp trả về từ POST /media/upload',
+    example: ['workspace_abc123/9b1c-video.mp4'],
   })
   @IsOptional()
   @IsArray()
   @IsString({ each: true })
-  mediaUrls?: string[];
+  mediaKeys?: string[];
 
   @ApiPropertyOptional({
     description: 'Danh sách Social Account IDs muốn đăng bài',

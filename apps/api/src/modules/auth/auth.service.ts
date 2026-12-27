@@ -1,4 +1,4 @@
-import { ConflictException, Injectable, UnauthorizedException } from '@nestjs/common';
+import { ConflictException, Injectable, UnauthorizedException, ServiceUnavailableException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
@@ -141,25 +141,32 @@ export class AuthService {
     const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
     const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
 
-    // 1. Xác thực bảo mật Token qua API của Supabase
-    if (supabaseUrl && supabaseAnonKey && supabaseToken) {
-      try {
-        const axios = require('axios');
-        const response = await axios.get(`${supabaseUrl}/auth/v1/user`, {
-          headers: {
-            apikey: supabaseAnonKey,
-            Authorization: `Bearer ${supabaseToken}`
-          }
-        });
+    // 1. Xác thực bảo mật Token qua API của Supabase.
+    // Endpoint này là @Public và trả về phiên đăng nhập, nên BẮT BUỘC fail-closed:
+    // thiếu cấu hình hoặc thiếu token thì từ chối, không bao giờ bỏ qua bước xác thực.
+    if (!supabaseUrl || !supabaseAnonKey) {
+      throw new ServiceUnavailableException('Đăng nhập qua Supabase chưa được cấu hình');
+    }
+    if (typeof supabaseToken !== 'string' || !supabaseToken.trim()) {
+      throw new UnauthorizedException('Thiếu token xác thực Supabase');
+    }
 
-        const supabaseUser = response.data;
-        if (supabaseUser.email !== email) {
-          throw new UnauthorizedException('Token Supabase không trùng khớp với email đăng nhập');
+    try {
+      const axios = require('axios');
+      const response = await axios.get(`${supabaseUrl}/auth/v1/user`, {
+        headers: {
+          apikey: supabaseAnonKey,
+          Authorization: `Bearer ${supabaseToken}`
         }
-      } catch (err: any) {
-        console.error('❌ Supabase verification failed:', err.message);
-        throw new UnauthorizedException('Token xác thực Supabase không hợp lệ hoặc đã hết hạn');
+      });
+
+      const supabaseUser = response.data;
+      if (!supabaseUser?.email || supabaseUser.email !== email) {
+        throw new UnauthorizedException('Token Supabase không trùng khớp với email đăng nhập');
       }
+    } catch (err: any) {
+      console.error('❌ Supabase verification failed:', err.message);
+      throw new UnauthorizedException('Token xác thực Supabase không hợp lệ hoặc đã hết hạn');
     }
 
     // 2. Tìm hoặc tự động đồng bộ người dùng cục bộ
@@ -239,5 +246,21 @@ export class AuthService {
       } : null,
     };
   }
-}
 
+  /** Phiên cho đúng một workspace mà người dùng là thành viên (mở từ Izzi AI). */
+  async issueWorkspaceSession(userId: string, workspaceId: string) {
+    const member = await this.prisma.teamMember.findUnique({
+      where: { workspaceId_userId: { workspaceId, userId } },
+      include: { user: true, workspace: true },
+    });
+    if (!member) {
+      throw new UnauthorizedException('Không tìm thấy workspace của tài khoản Izzi này');
+    }
+
+    return {
+      accessToken: this.jwtService.sign({ sub: userId, email: member.user.email, workspaceId }),
+      user: { id: userId, email: member.user.email, name: member.user.name },
+      defaultWorkspace: { id: workspaceId, name: member.workspace.name, role: member.role },
+    };
+  }
+}

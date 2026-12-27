@@ -4,8 +4,23 @@ import { useEffect, useState } from 'react';
 import { useAppStore } from '@/stores/useAppStore';
 import api from '@/lib/api';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import IzziLoginNotice from './IzziLoginNotice';
 
 export default function LoginPage() {
+  const [mode, setMode] = useState<'izzi' | 'standalone' | null>(null);
+
+  useEffect(() => {
+    api
+      .get<{ mode: 'izzi' | 'standalone' }>('/auth/mode')
+      .then((res) => setMode(res.mode))
+      .catch(() => setMode('izzi'));
+  }, []);
+
+  if (mode === null) return null;
+  return mode === 'standalone' ? <StandaloneLogin /> : <IzziLoginNotice />;
+}
+
+function StandaloneLogin() {
   const [isLogin, setIsLogin] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');

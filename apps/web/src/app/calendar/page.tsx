@@ -103,8 +103,9 @@ export default function CalendarPage() {
         limit: 100,
       });
       setPosts(result.data || []);
-    } catch {
-      setPosts([]);
+    } catch (err: any) {
+      // Keep what is on screen: an empty calendar would claim nothing is scheduled.
+      showNotification('error', err.message || 'Không tải được lịch đăng bài');
     } finally {
       setLoading(false);
     }
@@ -166,6 +167,12 @@ export default function CalendarPage() {
     setDragOverDate(null);
   };
 
+  // Also runs when the post is dropped outside the calendar.
+  const handleDragEnd = () => {
+    setDraggedPost(null);
+    setDragOverDate(null);
+  };
+
   const handleDrop = async (e: React.DragEvent, day: number) => {
     e.preventDefault();
     setDragOverDate(null);
@@ -186,24 +193,36 @@ export default function CalendarPage() {
 
     const newDate = new Date(currentYear, currentMonth, day, hours, minutes);
 
-    // Prevent scheduling in the past
-    if (newDate < new Date()) {
-      showNotification('error', 'Không thể lên lịch cho thời gian đã qua!');
+    if (getDateKey(newDate) === getDateKey(origDate) && draggedPost.scheduledAt) {
       setDraggedPost(null);
       return;
     }
 
+    // Another drag may start while the request runs, so let go of this one first.
+    setDraggedPost(null);
+
+    // Prevent scheduling in the past
+    if (newDate < new Date()) {
+      showNotification('error', 'Không thể lên lịch cho thời gian đã qua!');
+      return;
+    }
+
     try {
-      await api.patch(`/posts/${draggedPost.id}`, {
+      const moved = await api.patch<PostData>(`/posts/${draggedPost.id}`, {
         scheduledAt: newDate.toISOString(),
       });
-      showNotification('success', `📅 Đã chuyển "${draggedPost.title || 'Bài viết'}" sang ngày ${day}/${currentMonth + 1}`);
-      loadPosts();
+      const name = draggedPost.title || 'Bài viết';
+      const when = `${day}/${currentMonth + 1} lúc ${newDate.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}`;
+      showNotification(
+        'success',
+        moved.schedules.length > 0
+          ? `📅 "${name}" sẽ đăng ngày ${when}`
+          : `📅 Đã ghi ngày dự kiến ${when} cho "${name}". Bài chưa có kênh nào nên sẽ không tự đăng.`,
+      );
     } catch (err: any) {
       showNotification('error', err.message || 'Lỗi khi di chuyển bài viết');
     }
-
-    setDraggedPost(null);
+    loadPosts();
   };
 
   // ============================================================
@@ -405,6 +424,7 @@ export default function CalendarPage() {
                       key={post.id}
                       draggable={canDrag}
                       onDragStart={() => handleDragStart(post)}
+                      onDragEnd={handleDragEnd}
                       onClick={(e) => e.stopPropagation()}
                       style={{
                         fontSize: '10px',

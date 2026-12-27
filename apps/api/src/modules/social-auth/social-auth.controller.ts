@@ -1,4 +1,15 @@
-import { Controller, Get, Post, Param, Query, Body, Res } from '@nestjs/common';
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Get,
+  HttpException,
+  Logger,
+  Param,
+  Post,
+  Query,
+  Res,
+} from '@nestjs/common';
 import { SocialAuthService } from './social-auth.service';
 import { Public } from '../auth/decorators/public.decorator';
 import { ActiveWorkspace } from '../auth/decorators/auth-context.decorators';
@@ -6,10 +17,13 @@ import { RequireRole } from '../auth/decorators/require-role.decorator';
 import { Platform } from '@prisma/client';
 import { ApiTags, ApiOperation, ApiResponse, ApiQuery } from '@nestjs/swagger';
 import { Response } from 'express';
+import { confirmPage, connectedPage, failedPage, PLATFORM_LABELS } from './connect-pages';
 
 @ApiTags('Social Auth (OAuth 2.0)')
 @Controller('social-auth')
 export class SocialAuthController {
+  private readonly logger = new Logger(SocialAuthController.name);
+
   constructor(private readonly socialAuthService: SocialAuthService) {}
 
   @Get('accounts')
@@ -66,31 +80,66 @@ export class SocialAuthController {
     return this.socialAuthService.disconnectAccounts(workspaceId, body.ids);
   }
 
+  /**
+   * Provider đưa người dùng về đây trong trình duyệt của họ. Bước này chỉ hỏi xác nhận: một liên kết
+   * do người khác gửi không được tự nối trang của bạn vào tài khoản Izzi của họ.
+   */
   @Get('callback/:platform')
   @Public()
-  @ApiOperation({ summary: 'Callback xử lý trao đổi token OAuth 2.0' })
-  @ApiQuery({ name: 'code', required: true, description: 'Authorization Code từ MXH' })
-  @ApiQuery({ name: 'state', required: true, description: 'Workspace ID được truyền qua state' })
-  @ApiResponse({ status: 302, description: 'Redirect người dùng về Web/Desktop Client với trạng thái' })
+  @ApiOperation({ summary: 'Trang xác nhận kết nối sau khi đăng nhập ở nền tảng' })
+  @ApiQuery({ name: 'code', required: false, description: 'Authorization Code từ MXH' })
+  @ApiQuery({ name: 'state', required: true, description: 'Signed state phát hành lúc bấm kết nối' })
   async handleCallback(
-    @Param('platform') platform: Platform,
-    @Query('code') code: string,
-    @Query('state') state: string,
+    @Param('platform') platform: string,
+    @Query('code') code: unknown,
+    @Query('state') state: unknown,
     @Res() res: Response,
   ) {
+    return this.renderPage(platform, res, async () => {
+      if (typeof code !== 'string' || !code || typeof state !== 'string') {
+        throw new BadRequestException('Bạn đã huỷ hoặc nền tảng không cấp quyền.');
+      }
+      const account = await this.socialAuthService.describeConnection(platform, state);
+      return confirmPage({ platform, account, code, state });
+    });
+  }
+
+  @Post('callback/:platform/confirm')
+  @Public()
+  @ApiOperation({ summary: 'Hoàn tất kết nối sau khi người dùng xác nhận' })
+  async confirmCallback(
+    @Param('platform') platform: string,
+    @Body() body: Record<string, unknown>,
+    @Res() res: Response,
+  ) {
+    return this.renderPage(platform, res, async () => {
+      if (typeof body?.code !== 'string' || !body.code || typeof body.state !== 'string') {
+        throw new BadRequestException('Thiếu thông tin kết nối.');
+      }
+      const accounts = await this.socialAuthService.handleOAuthCallback(
+        platform as Platform,
+        body.code,
+        body.state,
+      );
+      return connectedPage(platform, accounts.map((account) => account.displayName));
+    });
+  }
+
+  /** Người dùng đang ở ngoài app nên mọi kết quả, kể cả lỗi, đều là một trang đọc được. */
+  private async renderPage(platform: string, res: Response, build: () => Promise<string>) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('html');
+    if (!Object.prototype.hasOwnProperty.call(PLATFORM_LABELS, platform)) {
+      return res.status(404).send(failedPage('Nền tảng này không được hỗ trợ.'));
+    }
     try {
-      // `state` là SIGNED OAuth state — service tự verify chữ ký và suy ra workspace
-      // tin cậy (Req 2.6, 8.2). KHÔNG còn fallback workspace giả mạo.
-      await this.socialAuthService.handleOAuthCallback(platform, code, state);
-      
-      // Chuyển hướng người dùng về trang giao diện với cờ success=true
-      const clientRedirectUrl = `http://localhost:3005/accounts?auth_success=true&platform=${platform}`;
-      return res.redirect(clientRedirectUrl);
-    } catch (error: any) {
-      // Chuyển hướng người dùng về trang giao diện kèm cờ báo lỗi
-      const clientRedirectUrl = `http://localhost:3005/accounts?auth_error=true&message=${encodeURIComponent(error.message)}`;
-      return res.redirect(clientRedirectUrl);
+      return res.status(200).send(await build());
+    } catch (err: any) {
+      if (err instanceof HttpException) {
+        return res.status(err.getStatus()).send(failedPage(err.message));
+      }
+      this.logger.error(`Kết nối ${platform} thất bại: ${err?.message}`);
+      return res.status(502).send(failedPage('Nền tảng không trả lời như mong đợi.'));
     }
   }
 }
-

@@ -43,10 +43,11 @@ export class SchedulerService implements OnModuleInit {
     // Enqueue job với delayed options và unique jobId
     await this.publishingQueue.add(
       'publish-post',
-      { scheduleId },
+      // Worker chỉ đăng khi giờ này còn khớp với database (xem claim-schedule.ts của worker).
+      { scheduleId, scheduledAt: new Date(scheduledAt).toISOString() },
       {
         delay,
-        jobId: `schedule_${scheduleId}`, // Idempotency: BullMQ tự động loại bỏ duplicate nếu jobId đã tồn tại trên Redis
+        jobId: this.publishJobId(scheduleId, scheduledAt), // Idempotency: BullMQ tự động loại bỏ duplicate nếu jobId đã tồn tại trên Redis
         priority, // Hỗ trợ hàng đợi ưu tiên (1 = Cao nhất, 10 = Mặc định)
         attempts: 5,
         backoff: {
@@ -59,6 +60,27 @@ export class SchedulerService implements OnModuleInit {
         removeOnFail: false, // Lưu logs lỗi trong Redis để giám sát
       }
     );
+  }
+
+  /**
+   * Giờ đăng là một phần của jobId: BullMQ bỏ qua mọi lần add trùng id, kể cả khi job cũ đã
+   * chạy xong hoặc thất bại, nên cùng một id cho mọi giờ sẽ làm mất lần dời lịch.
+   */
+  private publishJobId(scheduleId: string, scheduledAt: Date): string {
+    return `schedule_${scheduleId}_${new Date(scheduledAt).getTime()}`;
+  }
+
+  /**
+   * Dời job đăng bài sang giờ mới. Xoá job cũ chỉ để dọn hàng đợi: nếu không xoá được, worker
+   * vẫn bỏ qua nó vì giờ đăng trong database đã đổi (xem claim-schedule.ts của worker).
+   */
+  async movePublishJob(scheduleId: string, from: Date, to: Date) {
+    try {
+      await this.publishingQueue.remove(this.publishJobId(scheduleId, from));
+    } catch (error: any) {
+      this.logger.warn(`Không xoá được job cũ của Schedule ${scheduleId}: ${error.message}`);
+    }
+    await this.addDelayedPublishJob(scheduleId, to);
   }
 
   /**
