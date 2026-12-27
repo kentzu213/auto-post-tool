@@ -87,7 +87,7 @@ CADDY_HTTP_PORT="${CADDY_HTTP_PORT:-8080}"
 CADDY_HTTPS_PORT="${CADDY_HTTPS_PORT:-8443}"
 # Supabase (izziapi.com) — public values; the API verifies tokens against these.
 SUPABASE_URL="${SUPABASE_URL:-https://qdtfaebdgyyujygxnvqi.supabase.co}"
-SUPABASE_ANON_KEY="${SUPABASE_ANON_KEY:-eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFkdGZhZWJkZ3l5dWp5Z3hudnFpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzQ1Mjk2NjYsImV4cCI6MjA5MDEwNTY2Nn0.tVQKuDcX3WFSNTPxiZU4aenv4OVsJ9bMouxYPiYkUck}"
+SUPABASE_ANON_KEY="${SUPABASE_ANON_KEY:-sb_publishable_UkYy2u-G67kqTHJ9zpsfAw_CR01P6Ph}"
 log "Web+API (same origin) http://${APP_HOST}:${CADDY_HTTP_PORT}  (API under /api)"
 
 # ---------------------------------------------------------------------------
